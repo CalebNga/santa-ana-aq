@@ -170,16 +170,32 @@ with map_slot:
                    tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
                           "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
                    attr="Esri, HERE, Garmin, © OpenStreetMap contributors")
+    # Stations as GeoJSON so hovering can highlight a circle and show its details
+    feats = []
     for r in latest.itertuples():
         v = getattr(r, field)
-        name, color = cat(v)
-        folium.CircleMarker(
-            location=[r.lat, r.lon],
-            radius=3 if pd.isna(v) else max(4, min(v / 5, 28)),     # size by value
-            color=color, weight=1, fill=True, fill_color=color,
-            fill_opacity=0.25 if pd.isna(v) else 0.7,
-            popup=folium.Popup(f"<b>{r.SiteName}</b><br>{metric}: {fmt(v)}<br>{name}", max_width=220),
-        ).add_to(m)
+        cname, color = cat(v)
+        feats.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [r.lon, r.lat]},
+            "properties": {
+                "Station": r.SiteName, "AQI": fmt(v), "Category": cname, "color": color,
+                "radius": 3 if pd.isna(v) else max(4, min(v / 5, 28)),     # size by value
+                "opacity": 0.25 if pd.isna(v) else 0.7,
+            },
+        })
+    folium.GeoJson(
+        {"type": "FeatureCollection", "features": feats},
+        marker=folium.CircleMarker(),
+        style_function=lambda f: {
+            "radius": f["properties"]["radius"], "color": f["properties"]["color"],
+            "fillColor": f["properties"]["color"], "fillOpacity": f["properties"]["opacity"],
+            "weight": 1,
+        },
+        highlight_function=lambda f: {"color": "#ffffff", "weight": 3, "fillOpacity": 1.0},
+        tooltip=folium.GeoJsonTooltip(fields=["Station", "AQI", "Category"],
+                                      aliases=["Station", metric, "Category"], sticky=True),
+    ).add_to(m)
     out = st_folium(m, height=585, use_container_width=True, key="map",
                     returned_objects=["bounds"])
 
