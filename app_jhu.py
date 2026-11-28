@@ -181,15 +181,30 @@ if b and b.get("_southWest") and b.get("_northEast"):
 else:  # first load, before the map reports its bounds
     view, view_df = latest, df
 
-with center:
+
+# Short health advice per category (summarized from EPA AQI guidance)
+ADVICE = {
+    "Good": "Air is clean. A good day to be active outside.",
+    "Moderate": "Acceptable for most. Unusually sensitive people may want to ease off long or hard outdoor activity.",
+    "Unhealthy for Sensitive Groups": "Children, older adults, and people with asthma, heart or lung disease should cut back on long or hard outdoor activity.",
+    "Unhealthy": "Everyone should reduce long or hard outdoor activity; sensitive groups should avoid it.",
+    "Very Unhealthy": "Everyone should avoid long or hard outdoor activity; sensitive groups stay indoors.",
+    "Hazardous": "Everyone should avoid outdoor activity.",
+    "No data": "No current readings in this area.",
+}
+
+with center:   # share of stations in each category (more meaningful than raw counts)
     counts = view["category"].value_counts()
+    total = max(int(view["OZONEPM_AQI"].notna().sum()), 1)
     cols = st.columns(4)
     for col, (name, hexc) in zip(cols, [("Good", "#00E400"), ("Moderate", "#FFFF00"),
                                         ("Unhealthy for Sensitive Groups", "#FF7E00"),
                                         ("Unhealthy", "#FF0000")]):
+        k = int(counts.get(name, 0))
         col.markdown(f'<div class="panel"><div class="label">{name}</div>'
                      f'<div class="big" style="color:{hexc};font-size:1.8rem">'
-                     f'{int(counts.get(name, 0))}</div></div>', unsafe_allow_html=True)
+                     f'{round(100 * k / total)}%</div>'
+                     f'<div class="label">{k} stations</div></div>', unsafe_allow_html=True)
 
 ranked = view.dropna(subset=["OZONEPM_AQI"]).sort_values("OZONEPM_AQI", ascending=False)
 
@@ -206,7 +221,8 @@ with left:
         st.markdown(rows or '<div class="note">No stations in view.</div>',
                     unsafe_allow_html=True)
 
-# ---------------- RIGHT: headline numbers + trends ----------------
+
+# ---------------- RIGHT: headline, what changed, why, what to do ----------------
 with right:
     top = view["OZONEPM_AQI"].max()
     name, hexc = cat(top)
@@ -215,32 +231,76 @@ with right:
                 f'<div class="big" style="color:{hexc}">{int(top) if pd.notna(top) else "–"}</div>'
                 f'<div class="label">{name} · {worst}</div></div>', unsafe_allow_html=True)
 
-    unhealthy = int((view["OZONEPM_AQI"] > 100).sum())
-    st.markdown(f'<div class="panel"><div class="label">Stations above AQI 100</div>'
-                f'<div class="big" style="color:#FF7E00">{unhealthy}</div></div>',
-                unsafe_allow_html=True)
-
     hourly = view_df.dropna(subset=["OZONEPM_AQI"]).copy()
     hourly["hour"] = hourly["ValidTime"].dt.floor("h")
-    trend = hourly.groupby("hour").agg(
-        max_aqi=("OZONEPM_AQI", "max"),
-        above_100=("OZONEPM_AQI", lambda s: int((s > 100).sum())),
-    )
-    # Which pollutant is driving the AQI? (fills the column, adds information)
-    pc1, pc2 = st.columns(2)
-    for col, label, field in [(pc1, "Max PM2.5 AQI", "PM25_AQI"),
-                              (pc2, "Max Ozone AQI", "OZONE_AQI")]:
-        v = view[field].max()
-        col.markdown(f'<div class="panel"><div class="label">{label}</div>'
-                     f'<div class="big" style="color:{cat(v)[1]};font-size:1.8rem">'
-                     f'{int(v) if pd.notna(v) else "–"}</div></div>',
-                     unsafe_allow_html=True)
+    trend = hourly.groupby("hour").agg(max_aqi=("OZONEPM_AQI", "max"),
+                                       pm25=("PM25_AQI", "max"),
+                                       ozone=("OZONE_AQI", "max"))
 
-    t1, t2 = st.tabs(["Highest AQI", "Stations > 100"])
-    with t1:
-        st.altair_chart(aqi_chart(trend["max_aqi"], height=300), use_container_width=True)
-    with t2:
-        st.bar_chart(trend["above_100"], height=300, color="#FF7E00")
+    # 1) 24-hour peak  2) change vs ~24 h ago
+    c1, c2 = st.columns(2)
+    if len(trend):
+        peak_t, peak_v = trend["max_aqi"].idxmax(), trend["max_aqi"].max()
+        c1.markdown(f'<div class="panel"><div class="label">24-h peak</div>'
+                    f'<div class="big" style="color:{cat(peak_v)[1]};font-size:1.8rem">{int(peak_v)}</div>'
+                    f'<div class="label">{peak_t.strftime("%a %I %p")}</div></div>',
+                    unsafe_allow_html=True)
+        change = trend["max_aqi"].iloc[-1] - trend["max_aqi"].iloc[0]
+        arrow, colr = ("▲", "#FF7E00") if change > 0 else ("▼", "#00E400") if change < 0 else ("■", "#bbb")
+        c2.markdown(f'<div class="panel"><div class="label">Change since 24 h ago</div>'
+                    f'<div class="big" style="color:{colr};font-size:1.8rem">{arrow} {abs(int(change))}</div>'
+                    f'<div class="label">highest AQI</div></div>', unsafe_allow_html=True)
+
+    # 3) Which pollutant is driving it  4) What residents should do
+    pm, oz = view["PM25_AQI"].max(), view["OZONE_AQI"].max()
+    driver = "PM2.5 (fine particles)" if (pd.notna(pm) and (pd.isna(oz) or pm >= oz)) else "Ozone (smog)"
+    st.markdown(f'<div class="panel"><div class="label">Main pollutant</div>'
+                f'<div style="text-align:center;font-size:1.3rem;font-weight:700;color:#fff">{driver}</div>'
+                f'<div class="label">PM2.5 AQI {int(pm) if pd.notna(pm) else "–"} · '
+                f'Ozone AQI {int(oz) if pd.notna(oz) else "–"}</div>'
+                f'<div class="label" style="margin-top:8px;color:{hexc}">{ADVICE[name]}</div></div>',
+                unsafe_allow_html=True)
+
+    st.markdown('<div class="label">Highest AQI · last 24 hours</div>', unsafe_allow_html=True)
+    st.altair_chart(aqi_chart(trend["max_aqi"], height=300), width="stretch")
+
+# ---------------- BOTTOM ROW: donut + PM2.5 vs Ozone ----------------
+st.markdown("<br>", unsafe_allow_html=True)
+b1, b2 = st.columns([1.2, 2.8])
+
+with b1:
+    st.markdown('<div class="label">Share of stations by AQI category</div>', unsafe_allow_html=True)
+    order = [n for _, n, _ in CATS]
+    shares = (view.dropna(subset=["OZONEPM_AQI"])["category"]
+                  .value_counts().reindex(order).dropna().reset_index())
+    shares.columns = ["Category", "Stations"]
+    shares["Percent"] = (100 * shares["Stations"] / shares["Stations"].sum()).round(0)
+    donut = alt.Chart(shares).mark_arc(innerRadius=70, stroke="#1b1b1b", strokeWidth=2).encode(
+        theta=alt.Theta("Stations:Q"),
+        color=alt.Color("Category:N",
+                        scale=alt.Scale(domain=order, range=[h for _, _, h in CATS]),
+                        legend=alt.Legend(orient="bottom", columns=2, title=None)),
+        order=alt.Order("Stations:Q", sort="descending"),
+        tooltip=["Category", "Stations", alt.Tooltip("Percent:Q", format=".0f", title="%")],
+    ).properties(height=320)
+    st.altair_chart(donut, width="stretch")
+
+with b2:
+    st.markdown('<div class="label">PM2.5 vs Ozone · highest AQI per hour (in view)</div>',
+                unsafe_allow_html=True)
+    long = (trend[["pm25", "ozone"]]
+              .rename(columns={"pm25": "PM2.5", "ozone": "Ozone"})
+              .reset_index().melt("hour", var_name="Pollutant", value_name="AQI").dropna())
+    long["hour"] = long["hour"].dt.tz_localize(None)
+    poll = alt.Chart(long).mark_line(strokeWidth=2.5, point=alt.OverlayMarkDef(size=45, filled=True)).encode(
+        x=alt.X("hour:T", title="Time (Pacific)", axis=alt.Axis(format="%I %p")),
+        y=alt.Y("AQI:Q", title="AQI"),
+        color=alt.Color("Pollutant:N", scale=alt.Scale(domain=["PM2.5", "Ozone"],
+                                                       range=["#FF4B4B", "#4FC3F7"]),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=[alt.Tooltip("hour:T", title="Time", format="%b %d, %I %p"), "Pollutant", "AQI"],
+    ).properties(height=340)
+    st.altair_chart(poll, width="stretch")
 
 st.markdown('<div class="note">AirNow data are preliminary and not fully verified. '
             'Circle size and color = Ozone & PM AQI (EPA categories). '
