@@ -262,7 +262,10 @@ with right:
 
     hourly = view_df.dropna(subset=["OZONEPM_AQI"]).copy()
     hourly["hour"] = hourly["ValidTime"].dt.floor("h").dt.tz_localize(None)
-    trend = hourly.groupby("hour", as_index=False)["OZONEPM_AQI"].max()
+    # worst station in each hour (so the tooltip can say WHERE the peak was)
+    trend = (hourly.loc[hourly.groupby("hour")["OZONEPM_AQI"].idxmax(),
+                        ["hour", "OZONEPM_AQI", "SiteName"]]
+                   .sort_values("hour").reset_index(drop=True))
     trend["Category"] = trend["OZONEPM_AQI"].apply(lambda a: cat(a)[0])
     with st.container(height=330, border=True):
         if len(trend):
@@ -271,13 +274,17 @@ with right:
                         f'<b style="color:{cat(pk.OZONEPM_AQI)[1]}">{int(pk.OZONEPM_AQI)}</b> '
                         f'at {pk.hour.strftime("%I %p")}</div>', unsafe_allow_html=True)
             order = [c for _, c, _ in CATS]
+            hover = alt.selection_point(on="mouseover", empty=True, clear="mouseout")
             bars = alt.Chart(trend).mark_bar(width={"band": 0.8}).encode(
                 x=alt.X("yearmonthdatehours(hour):T", title=None,
                         axis=alt.Axis(format="%I %p", labelColor="#ccc")),
                 y=alt.Y("OZONEPM_AQI:Q", title=None, axis=alt.Axis(labelColor="#ccc")),
                 color=alt.Color("Category:N", legend=None,
                                 scale=alt.Scale(domain=order, range=[h for _, _, h in CATS])),
-                tooltip=[alt.Tooltip("hour:T", title="Time", format="%b %d, %I %p"),
-                         alt.Tooltip("OZONEPM_AQI:Q", title="AQI"), "Category"],
-            ).properties(height=255).configure(background="transparent")
+                opacity=alt.condition(hover, alt.value(1.0), alt.value(0.35)),
+                tooltip=[alt.Tooltip("hour:T", title="Time", format="%a %b %d, %I %p"),
+                         alt.Tooltip("OZONEPM_AQI:Q", title="Highest AQI"),
+                         alt.Tooltip("Category:N", title="Category"),
+                         alt.Tooltip("SiteName:N", title="Station")],
+            ).add_params(hover).properties(height=255).configure(background="transparent")
             st.altair_chart(bars, width="stretch")
