@@ -13,6 +13,7 @@ import folium
 import pandas as pd
 import requests
 import streamlit as st
+from folium.plugins import Geocoder
 from streamlit_folium import st_folium
 
 # ---------------------------------------------------------------
@@ -154,8 +155,11 @@ latest = (df.sort_values("ValidTime")
             .reset_index(drop=True))
 updated = df["ValidTime"].max()
 
-st.markdown('<div class="head">California Air Quality Dashboard · EPA AirNow monitoring stations</div>',
+h1, h2 = st.columns([3.2, 1])
+h1.markdown('<div class="head">California Air Quality Dashboard · EPA AirNow monitoring stations</div>',
             unsafe_allow_html=True)
+searched = h2.selectbox("Search a station", sorted(latest["SiteName"].unique()), index=None,
+                        placeholder="🔍 Search a station…", label_visibility="collapsed")
 
 left, center, right = st.columns([1.05, 3.1, 2.25])
 
@@ -170,6 +174,8 @@ picked = None
 sel = st.session_state.get("hour_chart")
 if sel and sel.get("selection", {}).get("pick"):
     picked = sel["selection"]["pick"][0].get("SiteName")
+if searched:                      # a station typed in the search box wins
+    picked = searched
 picked_row = latest[latest["SiteName"] == picked].head(1) if picked else latest.iloc[0:0]
 
 with map_slot:
@@ -177,32 +183,18 @@ with map_slot:
                    tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
                           "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
                    attr="Esri, HERE, Garmin, © OpenStreetMap contributors")
-    # Stations as GeoJSON so hovering can highlight a circle and show its details
-    feats = []
     for r in latest.itertuples():
         v = getattr(r, field)
         cname, color = cat(v)
-        feats.append({
-            "type": "Feature",
-            "geometry": {"type": "Point", "coordinates": [r.lon, r.lat]},
-            "properties": {
-                "Station": r.SiteName, "AQI": fmt(v), "Category": cname, "color": color,
-                "radius": 3 if pd.isna(v) else max(4, min(v / 5, 28)),     # size by value
-                "opacity": 0.25 if pd.isna(v) else 0.7,
-            },
-        })
-    folium.GeoJson(
-        {"type": "FeatureCollection", "features": feats},
-        marker=folium.CircleMarker(),
-        style_function=lambda f: {
-            "radius": f["properties"]["radius"], "color": f["properties"]["color"],
-            "fillColor": f["properties"]["color"], "fillOpacity": f["properties"]["opacity"],
-            "weight": 1,
-        },
-        highlight_function=lambda f: {"color": "#ffffff", "weight": 3, "fillOpacity": 1.0},
-        tooltip=folium.GeoJsonTooltip(fields=["Station", "AQI", "Category"],
-                                      aliases=["Station", metric, "Category"], sticky=True),
-    ).add_to(m)
+        folium.CircleMarker(
+            location=[r.lat, r.lon],
+            radius=3 if pd.isna(v) else max(4, min(v / 5, 28)),     # size by value
+            color=color, weight=1, fill=True, fill_color=color,
+            fill_opacity=0.25 if pd.isna(v) else 0.7,
+            popup=folium.Popup(f"<b>{r.SiteName}</b><br>{metric}: {fmt(v)}<br>{cname}",
+                               max_width=220),
+        ).add_to(m)
+    Geocoder(collapsed=True, add_marker=False, position="topright").add_to(m)   # search places
     fly_to, fly_zoom = None, None
     if len(picked_row):
         pr = picked_row.iloc[0]
