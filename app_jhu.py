@@ -223,13 +223,35 @@ with center:
 # ---------------- RIGHT: two ranked lists + hourly bar chart ----------------
 with right:
     r1, r2 = st.columns(2)
-    for col, label, fld in [(r1, "PM2.5 AQI", "PM25_AQI"), (r2, "Ozone AQI", "OZONE_AQI")]:
-        with col:
-            v = view[fld].max()
-            with st.container(height=385, border=True):
-                st.markdown(f'<div class="label">Highest {label}</div>'
-                            f'<div class="big" style="color:{cat(v)[1]};font-size:2rem">{fmt(v)}</div>'
-                            + ranked_rows(view, fld, two_line=True), unsafe_allow_html=True)
+
+    # List 1: highest PM2.5 (the main pollutant most of the year in California)
+    with r1:
+        v = view["PM25_AQI"].max()
+        with st.container(height=385, border=True):
+            st.markdown(f'<div class="label">Highest PM2.5 AQI</div>'
+                        f'<div class="big" style="color:{cat(v)[1]};font-size:2rem">{fmt(v)}</div>'
+                        + ranked_rows(view, "PM25_AQI", two_line=True), unsafe_allow_html=True)
+
+    # List 2: biggest change over 24 h (newest reading minus oldest reading, per station)
+    with r2:
+        ts = (view_df.dropna(subset=["OZONEPM_AQI"]).sort_values("ValidTime")
+                      .groupby("SiteName")["OZONEPM_AQI"].agg(["first", "last"]))
+        ts["change"] = ts["last"] - ts["first"]
+        ts = ts.reindex(ts["change"].abs().sort_values(ascending=False).index)
+        worse = int((ts["change"] > 0).sum())
+        rows = ""
+        for name_, r in ts.iterrows():
+            ch = r["change"]
+            arrow, colr = ("▲", "#FF7E00") if ch > 0 else ("▼", "#00E400") if ch < 0 else ("■", "#bbb")
+            rows += (f'<div class="row"><span style="color:{colr};font-weight:700">{arrow} {abs(int(ch))}</span>'
+                     f' <span style="color:#aaa;font-size:0.8rem">now {int(r["last"])}</span>'
+                     f'<br><span class="name">{name_}</span></div>')
+        with st.container(height=385, border=True):
+            st.markdown(f'<div class="label">Worse than 24 h ago</div>'
+                        f'<div class="big" style="color:#FF7E00;font-size:2rem">{worse}</div>'
+                        f'<div class="label" style="margin-bottom:4px">stations · biggest changes first</div>'
+                        + (rows or '<div class="note">No stations in view.</div>'),
+                        unsafe_allow_html=True)
 
     hourly = view_df.dropna(subset=["OZONEPM_AQI"]).copy()
     hourly["hour"] = hourly["ValidTime"].dt.floor("h").dt.tz_localize(None)
