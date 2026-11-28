@@ -86,7 +86,8 @@ st.set_page_config(page_title="California Air Quality", layout="wide")
 st.markdown("""
 <style>
   .stApp {background:#1b1b1b;}
-  .block-container {padding-top:1rem; padding-bottom:0;}
+  .block-container {padding-top:3.5rem; padding-bottom:0;}  /* clear Streamlit's top bar */
+  header[data-testid="stHeader"] {background:#1b1b1b;}
   .panel {background:#222; border:1px solid #333; padding:10px 14px; margin-bottom:10px;}
   .label {color:#bbb; font-size:0.85rem; text-align:center;}
   .big {font-size:2.6rem; font-weight:700; text-align:center; line-height:1.1;}
