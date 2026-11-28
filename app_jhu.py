@@ -4,7 +4,7 @@ California Air Quality Dashboard - Johns Hopkins (JHU CSSE) style, built with St
 Layout (same structure as the JHU COVID-19 dashboard):
   left   : headline number + ranked list + last-updated box
   center : full-height dark map + tabs that switch what the circles show + info boxes
-  right  : two side-by-side ranked lists (PM2.5, Ozone) + hourly bar chart
+  right  : cleanest-air list + biggest-change list + hourly bar chart
 
 Run locally:  python -m streamlit run app_jhu.py
 """
@@ -224,13 +224,20 @@ with center:
 with right:
     r1, r2 = st.columns(2)
 
-    # List 1: highest PM2.5 (the main pollutant most of the year in California)
+    # List 1: cleanest air now (lowest AQI first) - complements the "worst" list on the left
     with r1:
-        v = view["PM25_AQI"].max()
+        clean = view.dropna(subset=["OZONEPM_AQI"]).sort_values("OZONEPM_AQI")
+        good = int((clean["OZONEPM_AQI"] <= 50).sum())
+        rows = "".join(
+            f'<div class="row"><span style="color:{cat(r.OZONEPM_AQI)[1]};font-weight:700">'
+            f'AQI {int(r.OZONEPM_AQI)}</span><br><span class="name">{r.SiteName}</span></div>'
+            for r in clean.itertuples())
         with st.container(height=385, border=True):
-            st.markdown(f'<div class="label">Highest PM2.5 AQI</div>'
-                        f'<div class="big" style="color:{cat(v)[1]};font-size:2rem">{fmt(v)}</div>'
-                        + ranked_rows(view, "PM25_AQI", two_line=True), unsafe_allow_html=True)
+            st.markdown(f'<div class="label">Cleanest air now</div>'
+                        f'<div class="big" style="color:#00E400;font-size:2rem">{good}</div>'
+                        f'<div class="label" style="margin-bottom:4px">stations with Good air · cleanest first</div>'
+                        + (rows or '<div class="note">No stations in view.</div>'),
+                        unsafe_allow_html=True)
 
     # List 2: biggest change over 24 h (newest reading minus oldest reading, per station)
     with r2:
