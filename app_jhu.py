@@ -155,11 +155,21 @@ latest = (df.sort_values("ValidTime")
             .reset_index(drop=True))
 updated = df["ValidTime"].max()
 
-h1, h2 = st.columns([3.2, 1])
+def reset_view():
+    """Clear the search box and the clicked bar, and send the map back to all of California."""
+    st.session_state["search"] = None
+    st.session_state["chart_ver"] = st.session_state.get("chart_ver", 0) + 1   # new chart = no selection
+    st.session_state["go_home"] = True
+
+
+h1, h2, h3 = st.columns([3.2, 1, 0.42])
 h1.markdown('<div class="head">California Air Quality Dashboard · EPA AirNow monitoring stations</div>',
             unsafe_allow_html=True)
 searched = h2.selectbox("Search a station", sorted(latest["SiteName"].unique()), index=None,
-                        placeholder="🔍 Search a station…", label_visibility="collapsed")
+                        placeholder="🔍 Search a station…", label_visibility="collapsed",
+                        key="search")
+h3.button("↺ Reset view", on_click=reset_view, use_container_width=True)
+chart_key = f"hour_chart_{st.session_state.get('chart_ver', 0)}"
 
 left, center, right = st.columns([1.05, 3.1, 2.25])
 
@@ -171,7 +181,7 @@ with center:
 
 # Which bar was clicked in the hourly chart? (Streamlit keeps it in session_state)
 picked = None
-sel = st.session_state.get("hour_chart")
+sel = st.session_state.get(chart_key)
 if sel and sel.get("selection", {}).get("pick"):
     picked = sel["selection"]["pick"][0].get("SiteName")
 if searched:                      # a station typed in the search box wins
@@ -196,6 +206,8 @@ with map_slot:
         ).add_to(m)
     Geocoder(collapsed=True, add_marker=False, position="topright").add_to(m)   # search places
     fly_to, fly_zoom = None, None
+    if st.session_state.pop("go_home", False):          # Reset button: back to California
+        fly_to, fly_zoom = [36.9, -119.4], 6
     if len(picked_row):
         pr = picked_row.iloc[0]
         folium.CircleMarker([pr.lat, pr.lon], radius=32, color="#ffffff", weight=3,
@@ -310,7 +322,7 @@ with right:
                          alt.Tooltip("Category:N", title="Category"),
                          alt.Tooltip("SiteName:N", title="Station")],
             ).add_params(hover, pick).properties(height=255).configure(background="transparent")
-            st.altair_chart(bars, width="stretch", key="hour_chart",
+            st.altair_chart(bars, width="stretch", key=chart_key,
                             on_select="rerun", selection_mode="pick")
             st.markdown('<div class="note" style="text-align:center">Click a bar to fly the map to '
                         'that station · click empty space to clear</div>', unsafe_allow_html=True)
