@@ -1,0 +1,206 @@
+"""
+California Air Quality - Johns Hopkins-style dashboard (Streamlit)
+Dark theme, big numbers, ranked list (left), dark map with sized circles (center),
+headline + trend charts (right).
+
+Run:  python -m streamlit run app_jhu.py
+"""
+import pandas as pd
+import folium
+import requests
+import streamlit as st
+from streamlit_folium import st_folium
+
+# ---------------------------------------------------------------
+# DATA: EPA AirNow, last 24 hours, all of California
+# ---------------------------------------------------------------
+URL = ("https://services.arcgis.com/cJ9YHowT8TU7DUyn/ArcGIS/rest/services/"
+       "Air_Now_Monitor_Data_Public/FeatureServer/0/query")
+BBOX = "-124.5,32.4,-114.1,42.1"   # California
+PAGE = 2000                         # the service returns at most ~2000 rows per request
+
+
+@st.cache_data(ttl=3600)
+def load_data() -> pd.DataFrame:
+    rows, offset = [], 0
+    while True:   # page through results (California x 24 hours is many rows)
+        params = {
+            "where": "1=1", "geometry": BBOX,
+            "geometryType": "esriGeometryEnvelope", "inSR": 4326,
+            "spatialRel": "esriSpatialRelIntersects",
+            "outFields": "SiteName,OZONEPM_AQI,PM25_AQI,OZONE_AQI,ValidTime",
+            "outSR": 4326, "f": "json",
+            "resultOffset": offset, "resultRecordCount": PAGE,
+        }
+        r = requests.get(URL, params=params, timeout=60)
+        r.raise_for_status()
+        js = r.json()
+        feats = js.get("features", [])
+        for f in feats:
+            a = f["attributes"]
+            g = f.get("geometry") or {}
+            a["lon"], a["lat"] = g.get("x"), g.get("y")
+            rows.append(a)
+        if not js.get("exceededTransferLimit") or not feats:
+            break
+        offset += len(feats)
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df["ValidTime"] = (pd.to_datetime(df["ValidTime"], unit="ms", utc=True)
+                         .dt.tz_convert("America/Los_Angeles"))
+    for c in ["OZONEPM_AQI", "PM25_AQI", "OZONE_AQI"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+        df.loc[df[c] < 0, c] = pd.NA
+    df["SiteName"] = df["SiteName"].fillna("").replace("", "Unnamed station")
+    return df
+
+
+# ---------------------------------------------------------------
+# AQI categories (EPA colors)
+# ---------------------------------------------------------------
+CATS = [
+    (50, "Good", "#00E400"),
+    (100, "Moderate", "#FFFF00"),
+    (150, "Unhealthy for Sensitive Groups", "#FF7E00"),
+    (200, "Unhealthy", "#FF0000"),
+    (300, "Very Unhealthy", "#8F3F97"),
+    (9999, "Hazardous", "#7E0023"),
+]
+
+
+def cat(aqi):
+    if pd.isna(aqi):
+        return "No data", "#777777"
+    for lim, name, hexc in CATS:
+        if aqi <= lim:
+            return name, hexc
+
+
+
+# ---------------------------------------------------------------
+# PAGE STYLE (dark, JHU-like panels)
+# ---------------------------------------------------------------
+st.set_page_config(page_title="California Air Quality", layout="wide")
+st.markdown("""
+<style>
+  .stApp {background:#1b1b1b;}
+  .block-container {padding-top:1rem; padding-bottom:0;}
+  .panel {background:#222; border:1px solid #333; padding:10px 14px; margin-bottom:10px;}
+  .label {color:#bbb; font-size:0.85rem; text-align:center;}
+  .big {font-size:2.6rem; font-weight:700; text-align:center; line-height:1.1;}
+  .row {border-bottom:1px solid #333; padding:4px 0; font-size:0.9rem; color:#ddd;}
+  .row b {display:inline-block; min-width:42px;}
+  .head {background:#2b2b2b; color:#fff; padding:8px 14px; font-size:1.4rem;
+         border:1px solid #333; margin-bottom:10px;}
+  .note {color:#888; font-size:0.75rem;}
+</style>
+""", unsafe_allow_html=True)
+
+df = load_data()
+if df.empty:
+    st.error("No data returned from AirNow. Try again later.")
+    st.stop()
+
+latest = (df.sort_values("ValidTime")
+            .groupby("SiteName", as_index=False).tail(1)
+            .reset_index(drop=True))
+latest[["category", "hex"]] = latest["OZONEPM_AQI"].apply(lambda a: pd.Series(cat(a)))
+
+updated = df["ValidTime"].max().strftime("%b %d, %Y %I:%M %p")
+st.markdown(f'<div class="head">California Air Quality Dashboard '
+            f'<span class="note">· EPA AirNow · last updated {updated} (Pacific)</span></div>',
+            unsafe_allow_html=True)
+
+left, center, right = st.columns([1.1, 3, 1.4])
+
+# ---------------- CENTER first: the map decides what is "in view" ----------------
+with center:
+    # Esri Dark Gray Canvas: free, no API key needed
+    m = folium.Map(
+        location=[36.8, -119.4], zoom_start=6, control_scale=True,
+        tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
+               "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
+        attr="Esri, HERE, Garmin, © OpenStreetMap contributors",
+    )
+    for r in latest.itertuples():
+        aqi = r.OZONEPM_AQI
+        folium.CircleMarker(
+            location=[r.lat, r.lon],
+            radius=4 if pd.isna(aqi) else max(4, min(aqi / 6, 30)),  # size by AQI
+            color="#141414", weight=1,
+            fill=True, fill_color=r.hex, fill_opacity=0.75,
+            popup=folium.Popup(  # click a circle to see details
+                f"<b>{r.SiteName}</b><br>AQI {'–' if pd.isna(aqi) else int(aqi)}"
+                f"<br>{r.category}", max_width=220),
+        ).add_to(m)
+    out = st_folium(m, height=560, use_container_width=True,
+                    key="map", returned_objects=["bounds"])
+
+# Filter everything to the current map view (like ArcGIS "filter by map extent")
+b = (out or {}).get("bounds")
+if b and b.get("_southWest") and b.get("_northEast"):
+    s, w = b["_southWest"]["lat"], b["_southWest"]["lng"]
+    n_, e = b["_northEast"]["lat"], b["_northEast"]["lng"]
+    in_view = latest["lat"].between(s, n_) & latest["lon"].between(w, e)
+    view = latest[in_view]
+    view_df = df[df["SiteName"].isin(view["SiteName"])]
+else:  # first load, before the map reports its bounds
+    view, view_df = latest, df
+
+with center:
+    counts = view["category"].value_counts()
+    cols = st.columns(4)
+    for col, (name, hexc) in zip(cols, [("Good", "#00E400"), ("Moderate", "#FFFF00"),
+                                        ("Unhealthy for Sensitive Groups", "#FF7E00"),
+                                        ("Unhealthy", "#FF0000")]):
+        col.markdown(f'<div class="panel"><div class="label">{name}</div>'
+                     f'<div class="big" style="color:{hexc};font-size:1.8rem">'
+                     f'{int(counts.get(name, 0))}</div></div>', unsafe_allow_html=True)
+
+ranked = view.dropna(subset=["OZONEPM_AQI"]).sort_values("OZONEPM_AQI", ascending=False)
+
+# ---------------- LEFT: totals + ranked list ----------------
+with left:
+    n = int(view["OZONEPM_AQI"].notna().sum())
+    st.markdown(f'<div class="panel"><div class="label">Stations reporting (in view)</div>'
+                f'<div class="big" style="color:#fff">{n}</div></div>', unsafe_allow_html=True)
+    rows = "".join(
+        f'<div class="row"><b style="color:{r.hex}">{int(r.OZONEPM_AQI)}</b> {r.SiteName}</div>'
+        for r in ranked.itertuples())
+    st.markdown('<div class="label">Stations by AQI</div>', unsafe_allow_html=True)
+    with st.container(height=520):
+        st.markdown(rows or '<div class="note">No stations in view.</div>',
+                    unsafe_allow_html=True)
+
+# ---------------- RIGHT: headline numbers + trends ----------------
+with right:
+    top = view["OZONEPM_AQI"].max()
+    name, hexc = cat(top)
+    worst = ranked.iloc[0].SiteName if len(ranked) else "–"
+    st.markdown(f'<div class="panel"><div class="label">Highest AQI in view</div>'
+                f'<div class="big" style="color:{hexc}">{int(top) if pd.notna(top) else "–"}</div>'
+                f'<div class="label">{name} · {worst}</div></div>', unsafe_allow_html=True)
+
+    unhealthy = int((view["OZONEPM_AQI"] > 100).sum())
+    st.markdown(f'<div class="panel"><div class="label">Stations above AQI 100</div>'
+                f'<div class="big" style="color:#FF7E00">{unhealthy}</div></div>',
+                unsafe_allow_html=True)
+
+    hourly = view_df.dropna(subset=["OZONEPM_AQI"]).copy()
+    hourly["hour"] = hourly["ValidTime"].dt.floor("h")
+    trend = hourly.groupby("hour").agg(
+        max_aqi=("OZONEPM_AQI", "max"),
+        above_100=("OZONEPM_AQI", lambda s: int((s > 100).sum())),
+    )
+    t1, t2 = st.tabs(["Highest AQI", "Stations > 100"])
+    with t1:
+        st.line_chart(trend["max_aqi"], height=220, color="#FF4B4B")
+    with t2:
+        st.bar_chart(trend["above_100"], height=220, color="#FF7E00")
+
+st.markdown('<div class="note">AirNow data are preliminary and not fully verified. '
+            'Circle size and color = Ozone & PM AQI (EPA categories). '
+            'Cards, list and charts follow the map view.</div>',
+            unsafe_allow_html=True)
