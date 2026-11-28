@@ -5,6 +5,7 @@ headline + trend charts (right).
 
 Run:  python -m streamlit run app_jhu.py
 """
+import altair as alt
 import pandas as pd
 import folium
 import requests
@@ -76,6 +77,36 @@ def cat(aqi):
     for lim, name, hexc in CATS:
         if aqi <= lim:
             return name, hexc
+
+
+def aqi_chart(series, height=260):
+    """Line + dots over shaded EPA AQI bands (like the ArcGIS chart guides)."""
+    data = series.dropna().reset_index()
+    data.columns = ["time", "aqi"]
+    data["time"] = data["time"].dt.tz_localize(None)        # show Pacific clock time
+    ymin = max(0, float(data["aqi"].min()) - 10)
+    ymax = max(60, float(data["aqi"].max()) + 10)
+    bands = pd.DataFrame({"y0": [0, 50, 100, 150, 200, 300],
+                          "y1": [50, 100, 150, 200, 300, 500],
+                          "c": [h for _, _, h in CATS]})
+    bands = bands[(bands.y1 > ymin) & (bands.y0 < ymax)].copy()
+    bands["y0"] = bands["y0"].clip(lower=ymin)
+    bands["y1"] = bands["y1"].clip(upper=ymax)
+    y = alt.Scale(domain=[ymin, ymax], nice=False)
+
+    bg = alt.Chart(bands).mark_rect(opacity=0.35).encode(
+        y=alt.Y("y0:Q", scale=y, title="AQI"), y2="y1:Q",
+        color=alt.Color("c:N", scale=None))
+    line = alt.Chart(data).mark_line(
+        color="#4FC3F7", strokeWidth=2,
+        point=alt.OverlayMarkDef(color="#4FC3F7", filled=True, size=55),
+    ).encode(
+        x=alt.X("time:T", title="Time (Pacific)", axis=alt.Axis(format="%I %p")),
+        y=alt.Y("aqi:Q", scale=y),
+        tooltip=[alt.Tooltip("time:T", title="Time", format="%b %d, %I:%M %p"),
+                 alt.Tooltip("aqi:Q", title="AQI")],
+    )
+    return (bg + line).properties(height=height)
 
 
 
@@ -197,7 +228,7 @@ with right:
     )
     t1, t2 = st.tabs(["Highest AQI", "Stations > 100"])
     with t1:
-        st.line_chart(trend["max_aqi"], height=220, color="#FF4B4B")
+        st.altair_chart(aqi_chart(trend["max_aqi"]), use_container_width=True)
     with t2:
         st.bar_chart(trend["above_100"], height=220, color="#FF7E00")
 
