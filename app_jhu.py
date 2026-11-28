@@ -160,6 +160,7 @@ def reset_view():
     st.session_state["search"] = None
     st.session_state["chart_ver"] = st.session_state.get("chart_ver", 0) + 1   # new chart = no selection
     st.session_state["go_home"] = True
+    st.session_state["selected"] = None
 
 
 h1, h2, h3 = st.columns([3.2, 1, 0.42])
@@ -170,6 +171,7 @@ searched = h2.selectbox("Search a station", sorted(latest["SiteName"].unique()),
                         key="search")
 h3.button("↺ Reset view", on_click=reset_view, use_container_width=True)
 chart_key = f"hour_chart_{st.session_state.get('chart_ver', 0)}"
+map_key = f"map_{st.session_state.get('chart_ver', 0)}"
 
 left, center, right = st.columns([1.05, 3.1, 2.25])
 
@@ -179,13 +181,18 @@ with center:
     metric = st.radio("Map shows", list(FIELDS), horizontal=True, label_visibility="collapsed")
     field = FIELDS[metric]
 
-# Which bar was clicked in the hourly chart? (Streamlit keeps it in session_state)
-picked = None
-sel = st.session_state.get(chart_key)
+# ONE selected station, set by whatever the user used last: search box, bar click, map click
+ss = st.session_state
+bar_pick = None
+sel = ss.get(chart_key)
 if sel and sel.get("selection", {}).get("pick"):
-    picked = sel["selection"]["pick"][0].get("SiteName")
-if searched:                      # a station typed in the search box wins
-    picked = searched
+    bar_pick = sel["selection"]["pick"][0].get("SiteName")
+if searched and searched != ss.get("prev_search"):
+    ss["selected"] = searched
+if bar_pick and bar_pick != ss.get("prev_bar"):
+    ss["selected"] = bar_pick
+ss["prev_search"], ss["prev_bar"] = searched, bar_pick
+picked = ss.get("selected")
 picked_row = latest[latest["SiteName"] == picked].head(1) if picked else latest.iloc[0:0]
 
 with map_slot:
@@ -214,8 +221,18 @@ with map_slot:
                             fill=False, dash_array="6",
                             tooltip=f"Selected: {pr.SiteName}").add_to(m)
         fly_to, fly_zoom = [pr.lat, pr.lon], 10
-    out = st_folium(m, height=585, use_container_width=True, key="map",
-                    returned_objects=["bounds"], center=fly_to, zoom=fly_zoom)
+    out = st_folium(m, height=585, use_container_width=True, key=map_key,
+                    returned_objects=["bounds", "last_object_clicked"],
+                    center=fly_to, zoom=fly_zoom)
+
+# Map click: find the station that was clicked and make it the selected station
+clk = (out or {}).get("last_object_clicked")
+if clk and clk != ss.get("prev_click"):
+    ss["prev_click"] = clk
+    d = (latest["lat"] - clk["lat"]) ** 2 + (latest["lon"] - clk["lng"]) ** 2
+    if len(d) and d.min() < 0.01:
+        ss["selected"] = latest.loc[d.idxmin(), "SiteName"]
+        st.rerun()          # redraw so the cards and chart show this station
 
 # Filter everything to the map view (like ArcGIS "filter by map extent")
 b = (out or {}).get("bounds")
@@ -246,13 +263,33 @@ with center:
     n = int(view[field].notna().sum())
     c1.markdown(f'<div class="panel" style="height:96px"><div class="big" style="color:#fff">{n}</div>'
                 f'<div class="label">stations reporting</div></div>', unsafe_allow_html=True)
-    worst_name = cat(view["OZONEPM_AQI"].max())[0]
-    c2.markdown(f'<div class="panel" style="height:96px;text-align:left">'
-                f'<div class="note"><b style="color:{cat(view["OZONEPM_AQI"].max())[1]}">'
-                f'Health advice ({worst_name}):</b> {ADVICE[worst_name]}<br>'
-                f'Data: <a href="https://www.airnow.gov" target="_blank">EPA AirNow</a> (preliminary, not '
-                f'regulatory) via Esri Living Atlas. Circle size and color = selected AQI. '
-                f'Lists and chart follow the map view.</div></div>', unsafe_allow_html=True)
+    if len(picked_row):
+        pr = picked_row.iloc[0]
+        st_hist = df[df["SiteName"] == pr.SiteName].dropna(subset=["OZONEPM_AQI"]).sort_values("ValidTime")
+        cname, ccolor = cat(pr.OZONEPM_AQI)
+        if len(st_hist):
+            chg = st_hist["OZONEPM_AQI"].iloc[-1] - st_hist["OZONEPM_AQI"].iloc[0]
+            pk = st_hist.loc[st_hist["OZONEPM_AQI"].idxmax()]
+            chg_txt = (f'{"▲" if chg > 0 else "▼" if chg < 0 else "■"} {abs(int(chg))} vs 24 h ago · '
+                       f'24-h peak {int(pk.OZONEPM_AQI)} at {pk.ValidTime.strftime("%I %p")}')
+        else:
+            chg_txt = "no readings in the last 24 h"
+        c2.markdown(f'<div class="panel" style="height:96px;text-align:left"><div class="note">'
+                    f'<b style="color:#fff;font-size:0.95rem">📍 {pr.SiteName}</b> &nbsp; '
+                    f'<b style="color:{ccolor}">AQI {fmt(pr.OZONEPM_AQI)} · {cname}</b><br>'
+                    f'PM2.5 AQI <b style="color:{cat(pr.PM25_AQI)[1]}">{fmt(pr.PM25_AQI)}</b> · '
+                    f'Ozone AQI <b style="color:{cat(pr.OZONE_AQI)[1]}">{fmt(pr.OZONE_AQI)}</b> · '
+                    f'{chg_txt} · last reading {pr.ValidTime.strftime("%I %p")}<br>'
+                    f'<b style="color:{ccolor}">Advice:</b> {ADVICE[cname]}</div></div>',
+                    unsafe_allow_html=True)
+    else:
+        worst_name = cat(view["OZONEPM_AQI"].max())[0]
+        c2.markdown(f'<div class="panel" style="height:96px;text-align:left">'
+                    f'<div class="note"><b style="color:{cat(view["OZONEPM_AQI"].max())[1]}">'
+                    f'Health advice ({worst_name}):</b> {ADVICE[worst_name]}<br>'
+                    f'Data: <a href="https://www.airnow.gov" target="_blank">EPA AirNow</a> (preliminary, not '
+                    f'regulatory) via Esri Living Atlas. Click a circle, a bar, or search a station '
+                    f'for its details.</div></div>', unsafe_allow_html=True)
 
 # ---------------- RIGHT: two ranked lists + hourly bar chart ----------------
 with right:
@@ -294,7 +331,8 @@ with right:
                         + (rows or '<div class="note">No stations in view.</div>'),
                         unsafe_allow_html=True)
 
-    hourly = view_df.dropna(subset=["OZONEPM_AQI"]).copy()
+    chart_src = df[df["SiteName"] == picked] if len(picked_row) else view_df
+    hourly = chart_src.dropna(subset=["OZONEPM_AQI"]).copy()
     hourly["hour"] = hourly["ValidTime"].dt.floor("h").dt.tz_localize(None)
     # worst station in each hour (so the tooltip can say WHERE the peak was)
     trend = (hourly.loc[hourly.groupby("hour")["OZONEPM_AQI"].idxmax(),
@@ -304,7 +342,8 @@ with right:
     with st.container(height=345, border=True):
         if len(trend):
             pk = trend.loc[trend["OZONEPM_AQI"].idxmax()]
-            st.markdown(f'<div class="label" style="padding-bottom:10px">Highest AQI per hour · 24-h peak '
+            title = f"{picked} · AQI per hour" if len(picked_row) else "Highest AQI per hour"
+            st.markdown(f'<div class="label" style="padding-bottom:10px">{title} · 24-h peak '
                         f'<b style="color:{cat(pk.OZONEPM_AQI)[1]}">{int(pk.OZONEPM_AQI)}</b> '
                         f'at {pk.hour.strftime("%I %p")}</div>', unsafe_allow_html=True)
             order = [c for _, c, _ in CATS]
