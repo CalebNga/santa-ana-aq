@@ -226,11 +226,21 @@ with right:
         max_aqi=("OZONEPM_AQI", "max"),
         above_100=("OZONEPM_AQI", lambda s: int((s > 100).sum())),
     )
+    # Which pollutant is driving the AQI? (fills the column, adds information)
+    pc1, pc2 = st.columns(2)
+    for col, label, field in [(pc1, "Max PM2.5 AQI", "PM25_AQI"),
+                              (pc2, "Max Ozone AQI", "OZONE_AQI")]:
+        v = view[field].max()
+        col.markdown(f'<div class="panel"><div class="label">{label}</div>'
+                     f'<div class="big" style="color:{cat(v)[1]};font-size:1.8rem">'
+                     f'{int(v) if pd.notna(v) else "–"}</div></div>',
+                     unsafe_allow_html=True)
+
     t1, t2 = st.tabs(["Highest AQI", "Stations > 100"])
     with t1:
-        st.altair_chart(aqi_chart(trend["max_aqi"]), use_container_width=True)
+        st.altair_chart(aqi_chart(trend["max_aqi"], height=300), use_container_width=True)
     with t2:
-        st.bar_chart(trend["above_100"], height=220, color="#FF7E00")
+        st.bar_chart(trend["above_100"], height=300, color="#FF7E00")
 
 st.markdown('<div class="note">AirNow data are preliminary and not fully verified. '
             'Circle size and color = Ozone & PM AQI (EPA categories). '
