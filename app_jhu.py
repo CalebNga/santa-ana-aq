@@ -165,6 +165,13 @@ with center:
     metric = st.radio("Map shows", list(FIELDS), horizontal=True, label_visibility="collapsed")
     field = FIELDS[metric]
 
+# Which bar was clicked in the hourly chart? (Streamlit keeps it in session_state)
+picked = None
+sel = st.session_state.get("hour_chart")
+if sel and sel.get("selection", {}).get("pick"):
+    picked = sel["selection"]["pick"][0].get("SiteName")
+picked_row = latest[latest["SiteName"] == picked].head(1) if picked else latest.iloc[0:0]
+
 with map_slot:
     m = folium.Map(location=[36.9, -119.4], zoom_start=6, control_scale=True,
                    tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
@@ -196,8 +203,15 @@ with map_slot:
         tooltip=folium.GeoJsonTooltip(fields=["Station", "AQI", "Category"],
                                       aliases=["Station", metric, "Category"], sticky=True),
     ).add_to(m)
+    fly_to, fly_zoom = None, None
+    if len(picked_row):
+        pr = picked_row.iloc[0]
+        folium.CircleMarker([pr.lat, pr.lon], radius=32, color="#ffffff", weight=3,
+                            fill=False, dash_array="6",
+                            tooltip=f"Selected: {pr.SiteName}").add_to(m)
+        fly_to, fly_zoom = [pr.lat, pr.lon], 10
     out = st_folium(m, height=585, use_container_width=True, key="map",
-                    returned_objects=["bounds"])
+                    returned_objects=["bounds"], center=fly_to, zoom=fly_zoom)
 
 # Filter everything to the map view (like ArcGIS "filter by map extent")
 b = (out or {}).get("bounds")
@@ -283,7 +297,7 @@ with right:
                         ["hour", "OZONEPM_AQI", "SiteName"]]
                    .sort_values("hour").reset_index(drop=True))
     trend["Category"] = trend["OZONEPM_AQI"].apply(lambda a: cat(a)[0])
-    with st.container(height=330, border=True):
+    with st.container(height=345, border=True):
         if len(trend):
             pk = trend.loc[trend["OZONEPM_AQI"].idxmax()]
             st.markdown(f'<div class="label" style="padding-bottom:10px">Highest AQI per hour · 24-h peak '
@@ -291,6 +305,7 @@ with right:
                         f'at {pk.hour.strftime("%I %p")}</div>', unsafe_allow_html=True)
             order = [c for _, c, _ in CATS]
             hover = alt.selection_point(on="mouseover", empty=True, clear="mouseout")
+            pick = alt.selection_point(name="pick", on="click", fields=["SiteName"], empty=True)
             bars = alt.Chart(trend).mark_bar(width={"band": 0.8}).encode(
                 x=alt.X("yearmonthdatehours(hour):T", title=None,
                         axis=alt.Axis(format="%I %p", labelColor="#ccc")),
@@ -302,5 +317,8 @@ with right:
                          alt.Tooltip("OZONEPM_AQI:Q", title="Highest AQI"),
                          alt.Tooltip("Category:N", title="Category"),
                          alt.Tooltip("SiteName:N", title="Station")],
-            ).add_params(hover).properties(height=255).configure(background="transparent")
-            st.altair_chart(bars, width="stretch")
+            ).add_params(hover, pick).properties(height=255).configure(background="transparent")
+            st.altair_chart(bars, width="stretch", key="hour_chart",
+                            on_select="rerun", selection_mode="pick")
+            st.markdown('<div class="note" style="text-align:center">Click a bar to fly the map to '
+                        'that station · click empty space to clear</div>', unsafe_allow_html=True)
