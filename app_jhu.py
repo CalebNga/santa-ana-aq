@@ -1,13 +1,16 @@
 """
-California Air Quality - Johns Hopkins-style dashboard (Streamlit)
-Dark theme, big numbers, ranked list (left), dark map with sized circles (center),
-headline + trend charts (right).
+California Air Quality Dashboard - Johns Hopkins (JHU CSSE) style, built with Streamlit.
 
-Run:  python -m streamlit run app_jhu.py
+Layout (same structure as the JHU COVID-19 dashboard):
+  left   : headline number + ranked list + last-updated box
+  center : full-height dark map + tabs that switch what the circles show + info boxes
+  right  : two side-by-side ranked lists (PM2.5, Ozone) + hourly bar chart
+
+Run locally:  python -m streamlit run app_jhu.py
 """
 import altair as alt
-import pandas as pd
 import folium
+import pandas as pd
 import requests
 import streamlit as st
 from streamlit_folium import st_folium
@@ -79,54 +82,65 @@ def cat(aqi):
             return name, hexc
 
 
-def aqi_chart(series, height=260):
-    """Line + dots over shaded EPA AQI bands (like the ArcGIS chart guides)."""
-    data = series.dropna().reset_index()
-    data.columns = ["time", "aqi"]
-    data["time"] = data["time"].dt.tz_localize(None)        # show Pacific clock time
-    ymin = max(0, float(data["aqi"].min()) - 10)
-    ymax = max(60, float(data["aqi"].max()) + 10)
-    bands = pd.DataFrame({"y0": [0, 50, 100, 150, 200, 300],
-                          "y1": [50, 100, 150, 200, 300, 500],
-                          "c": [h for _, _, h in CATS]})
-    bands = bands[(bands.y1 > ymin) & (bands.y0 < ymax)].copy()
-    bands["y0"] = bands["y0"].clip(lower=ymin)
-    bands["y1"] = bands["y1"].clip(upper=ymax)
-    y = alt.Scale(domain=[ymin, ymax], nice=False)
 
-    bg = alt.Chart(bands).mark_rect(opacity=0.35).encode(
-        y=alt.Y("y0:Q", scale=y, title="AQI"), y2="y1:Q",
-        color=alt.Color("c:N", scale=None))
-    line = alt.Chart(data).mark_line(
-        color="#4FC3F7", strokeWidth=2,
-        point=alt.OverlayMarkDef(color="#4FC3F7", filled=True, size=55),
-    ).encode(
-        x=alt.X("time:T", title="Time (Pacific)", axis=alt.Axis(format="%I %p")),
-        y=alt.Y("aqi:Q", scale=y),
-        tooltip=[alt.Tooltip("time:T", title="Time", format="%b %d, %I:%M %p"),
-                 alt.Tooltip("aqi:Q", title="AQI")],
-    )
-    return (bg + line).properties(height=height)
 
+
+ADVICE = {  # short health advice per category (summarized from EPA AQI guidance)
+    "Good": "Air is clean. A good day to be active outside.",
+    "Moderate": "Acceptable for most people. Unusually sensitive people may want to ease off long or hard outdoor activity.",
+    "Unhealthy for Sensitive Groups": "Children, older adults, and people with asthma, heart or lung disease should cut back on long or hard outdoor activity.",
+    "Unhealthy": "Everyone should reduce long or hard outdoor activity; sensitive groups should avoid it.",
+    "Very Unhealthy": "Everyone should avoid long or hard outdoor activity.",
+    "Hazardous": "Everyone should avoid outdoor activity.",
+    "No data": "No current readings in this area.",
+}
+FIELDS = {"Overall AQI": "OZONEPM_AQI", "PM2.5 AQI": "PM25_AQI", "Ozone AQI": "OZONE_AQI"}
+
+
+def fmt(v):
+    return "–" if pd.isna(v) else f"{int(v)}"
+
+
+def ranked_rows(frame, field, two_line=False):
+    """HTML rows: colored AQI number + station name (JHU list style)."""
+    f = frame.dropna(subset=[field]).sort_values(field, ascending=False)
+    out = []
+    for r in f.itertuples():
+        v = getattr(r, field)
+        color = cat(v)[1]
+        if two_line:
+            out.append(f'<div class="row"><span style="color:{color};font-weight:700">AQI {int(v)}</span>'
+                       f'<br><span class="name">{r.SiteName}</span></div>')
+        else:
+            out.append(f'<div class="row"><b style="color:{color}">{int(v)}</b> '
+                       f'<span class="name">{r.SiteName}</span></div>')
+    return "".join(out) or '<div class="note">No stations in view.</div>'
 
 
 # ---------------------------------------------------------------
-# PAGE STYLE (dark, JHU-like panels)
+# PAGE STYLE: black background, gray-bordered panels, no gaps (JHU look)
 # ---------------------------------------------------------------
-st.set_page_config(page_title="California Air Quality", layout="wide")
+st.set_page_config(page_title="California Air Quality Dashboard", layout="wide")
 st.markdown("""
 <style>
-  .stApp {background:#1b1b1b;}
-  .block-container {padding-top:3rem; padding-bottom:0;}  /* clear Streamlit's top bar */
-  header[data-testid="stHeader"] {background:#1b1b1b;}
-  .panel {background:#222; border:1px solid #333; padding:8px 12px; margin-bottom:8px;}
-  .label {color:#bbb; font-size:0.85rem; text-align:center;}
-  .big {font-size:2.6rem; font-weight:700; text-align:center; line-height:1.1;}
-  .row {border-bottom:1px solid #333; padding:4px 0; font-size:0.9rem; color:#ddd;}
-  .row b {display:inline-block; min-width:42px;}
-  .head {background:#2b2b2b; color:#fff; padding:6px 14px; font-size:1.3rem;
-         border:1px solid #333; margin-bottom:10px;}
-  .note {color:#888; font-size:0.75rem;}
+  .stApp {background:#000;}
+  header[data-testid="stHeader"] {background:#000;}
+  .block-container {padding:2.6rem 0.8rem 0 0.8rem; max-width:100%;}
+  div[data-testid="stHorizontalBlock"] {gap:0.4rem;}
+  div[data-testid="stVerticalBlock"] {gap:0.4rem;}
+  .panel {background:#1c1c1c; border:1px solid #3a3a3a; padding:6px 10px; text-align:center;}
+  .label {color:#ddd; font-size:0.85rem; text-align:center;}
+  .big {font-size:2.4rem; font-weight:700; line-height:1.1; text-align:center;}
+  .row {border-bottom:1px solid #333; padding:3px 2px; font-size:0.88rem; text-align:left;}
+  .row b {display:inline-block; min-width:36px;}
+  .name {color:#eee;}
+  .head {background:#1c1c1c; border:1px solid #3a3a3a; color:#fff; padding:4px 12px;
+         font-size:1.25rem;}
+  .note {color:#aaa; font-size:0.78rem; text-align:left;}
+  .note a {color:#4FC3F7;}
+  div[data-testid="stVerticalBlockBorderWrapper"] {background:#1c1c1c; border-color:#3a3a3a !important;
+         border-radius:0 !important;}
+  div[role="radiogroup"] {justify-content:center;}
 </style>
 """, unsafe_allow_html=True)
 
@@ -138,140 +152,103 @@ if df.empty:
 latest = (df.sort_values("ValidTime")
             .groupby("SiteName", as_index=False).tail(1)
             .reset_index(drop=True))
-latest[["category", "hex"]] = latest["OZONEPM_AQI"].apply(lambda a: pd.Series(cat(a)))
+updated = df["ValidTime"].max()
 
-updated = df["ValidTime"].max().strftime("%b %d, %Y %I:%M %p")
-st.markdown(f'<div class="head">California Air Quality Dashboard '
-            f'<span class="note">· EPA AirNow · last updated {updated} (Pacific)</span></div>',
+st.markdown('<div class="head">California Air Quality Dashboard · EPA AirNow monitoring stations</div>',
             unsafe_allow_html=True)
 
-left, center, right = st.columns([1.1, 3, 1.4])
+left, center, right = st.columns([1.05, 3.1, 2.25])
 
-# ---------------- CENTER first: the map decides what is "in view" ----------------
+# ---------------- CENTER: map + "tabs" (like Cumulative / Active / Incidence) ----------------
 with center:
-    # Esri Dark Gray Canvas: free, no API key needed
-    m = folium.Map(
-        location=[36.8, -119.4], zoom_start=6, control_scale=True,
-        tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
-               "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
-        attr="Esri, HERE, Garmin, © OpenStreetMap contributors",
-    )
+    map_slot = st.container()          # filled after we know which tab is selected
+    metric = st.radio("Map shows", list(FIELDS), horizontal=True, label_visibility="collapsed")
+    field = FIELDS[metric]
+
+with map_slot:
+    m = folium.Map(location=[36.9, -119.4], zoom_start=6, control_scale=True,
+                   tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
+                          "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
+                   attr="Esri, HERE, Garmin, © OpenStreetMap contributors")
     for r in latest.itertuples():
-        aqi = r.OZONEPM_AQI
+        v = getattr(r, field)
+        name, color = cat(v)
         folium.CircleMarker(
             location=[r.lat, r.lon],
-            radius=4 if pd.isna(aqi) else max(4, min(aqi / 6, 30)),  # size by AQI
-            color="#141414", weight=1,
-            fill=True, fill_color=r.hex, fill_opacity=0.75,
-            popup=folium.Popup(  # click a circle to see details
-                f"<b>{r.SiteName}</b><br>AQI {'–' if pd.isna(aqi) else int(aqi)}"
-                f"<br>{r.category}", max_width=220),
+            radius=3 if pd.isna(v) else max(4, min(v / 5, 28)),     # size by value
+            color=color, weight=1, fill=True, fill_color=color,
+            fill_opacity=0.25 if pd.isna(v) else 0.7,
+            popup=folium.Popup(f"<b>{r.SiteName}</b><br>{metric}: {fmt(v)}<br>{name}", max_width=220),
         ).add_to(m)
-    out = st_folium(m, height=470, use_container_width=True,
-                    key="map", returned_objects=["bounds"])
+    out = st_folium(m, height=520, use_container_width=True, key="map",
+                    returned_objects=["bounds"])
 
-# Filter everything to the current map view (like ArcGIS "filter by map extent")
+# Filter everything to the map view (like ArcGIS "filter by map extent")
 b = (out or {}).get("bounds")
 if b and b.get("_southWest") and b.get("_northEast"):
-    s, w = b["_southWest"]["lat"], b["_southWest"]["lng"]
-    n_, e = b["_northEast"]["lat"], b["_northEast"]["lng"]
-    in_view = latest["lat"].between(s, n_) & latest["lon"].between(w, e)
-    view = latest[in_view]
-    view_df = df[df["SiteName"].isin(view["SiteName"])]
-else:  # first load, before the map reports its bounds
-    view, view_df = latest, df
+    s_, w_ = b["_southWest"]["lat"], b["_southWest"]["lng"]
+    n_, e_ = b["_northEast"]["lat"], b["_northEast"]["lng"]
+    view = latest[latest["lat"].between(s_, n_) & latest["lon"].between(w_, e_)]
+else:
+    view = latest
+view_df = df[df["SiteName"].isin(view["SiteName"])]
 
-
-# Short health advice per category (summarized from EPA AQI guidance)
-ADVICE = {
-    "Good": "Air is clean. A good day to be active outside.",
-    "Moderate": "Acceptable for most. Unusually sensitive people may want to ease off long or hard outdoor activity.",
-    "Unhealthy for Sensitive Groups": "Children, older adults, and people with asthma, heart or lung disease should cut back on long or hard outdoor activity.",
-    "Unhealthy": "Everyone should reduce long or hard outdoor activity; sensitive groups should avoid it.",
-    "Very Unhealthy": "Everyone should avoid long or hard outdoor activity; sensitive groups stay indoors.",
-    "Hazardous": "Everyone should avoid outdoor activity.",
-    "No data": "No current readings in this area.",
-}
-
-with center:   # donut: share of stations by category (replaces the 4 count cards)
-    order = [n for _, n, _ in CATS]
-    shares = (view.dropna(subset=["OZONEPM_AQI"])["category"]
-                  .value_counts().reindex(order).dropna().reset_index())
-    shares.columns = ["Category", "Stations"]
-    pct = (100 * shares["Stations"] / shares["Stations"].sum()).round(0).astype(int)
-    shares["Label"] = shares["Category"] + "  " + pct.astype(str) + "%"
-    colors = dict((n, h) for _, n, h in CATS)
-    donut = alt.Chart(shares).mark_arc(innerRadius=45, stroke="#1b1b1b", strokeWidth=2).encode(
-        theta=alt.Theta("Stations:Q"),
-        color=alt.Color("Label:N",
-                        scale=alt.Scale(domain=list(shares["Label"]),
-                                        range=[colors[c] for c in shares["Category"]]),
-                        legend=alt.Legend(orient="right", title="Stations in view by AQI category",
-                                          labelFontSize=13, titleFontSize=12, symbolSize=180)),
-        order=alt.Order("Stations:Q", sort="descending"),
-        tooltip=["Category", "Stations"],
-    ).properties(height=170)
-    st.altair_chart(donut, width="stretch")
-
-ranked = view.dropna(subset=["OZONEPM_AQI"]).sort_values("OZONEPM_AQI", ascending=False)
-
-# ---------------- LEFT: totals + ranked list ----------------
+# ---------------- LEFT: headline + ranked list + last updated ----------------
 with left:
-    n = int(view["OZONEPM_AQI"].notna().sum())
-    st.markdown(f'<div class="panel"><div class="label">Stations reporting (in view)</div>'
-                f'<div class="big" style="color:#fff">{n}</div></div>', unsafe_allow_html=True)
-    rows = "".join(
-        f'<div class="row"><b style="color:{r.hex}">{int(r.OZONEPM_AQI)}</b> {r.SiteName}</div>'
-        for r in ranked.itertuples())
-    st.markdown('<div class="label">Stations by AQI</div>', unsafe_allow_html=True)
-    with st.container(height=530):
-        st.markdown(rows or '<div class="note">No stations in view.</div>',
+    top = view[field].max()
+    st.markdown(f'<div class="panel"><div class="label">Highest {metric}</div>'
+                f'<div class="big" style="color:{cat(top)[1]}">{fmt(top)}</div></div>',
+                unsafe_allow_html=True)
+    with st.container(height=455, border=True):
+        st.markdown(f'<div class="label">{metric} by Station</div>' + ranked_rows(view, field),
                     unsafe_allow_html=True)
+    st.markdown(f'<div class="panel"><div class="label">Last Updated (Pacific)</div>'
+                f'<div style="color:#fff;font-size:1.15rem;font-weight:700">'
+                f'{updated.strftime("%m/%d/%Y, %I:%M %p")}</div></div>', unsafe_allow_html=True)
 
+# ---------------- CENTER bottom: count + info box (like "189 countries" + notes) ----------------
+with center:
+    c1, c2 = st.columns([1, 4.2])
+    n = int(view[field].notna().sum())
+    c1.markdown(f'<div class="panel" style="height:96px"><div class="big" style="color:#fff">{n}</div>'
+                f'<div class="label">stations reporting</div></div>', unsafe_allow_html=True)
+    worst_name = cat(view["OZONEPM_AQI"].max())[0]
+    c2.markdown(f'<div class="panel" style="height:96px;text-align:left">'
+                f'<div class="note"><b style="color:{cat(view["OZONEPM_AQI"].max())[1]}">'
+                f'Health advice ({worst_name}):</b> {ADVICE[worst_name]}<br>'
+                f'Data: <a href="https://www.airnow.gov" target="_blank">EPA AirNow</a> (preliminary, not '
+                f'regulatory) via Esri Living Atlas. Circle size and color = selected AQI. '
+                f'Lists and chart follow the map view.</div></div>', unsafe_allow_html=True)
 
-# ---------------- RIGHT: headline, what changed, why, what to do ----------------
+# ---------------- RIGHT: two ranked lists + hourly bar chart ----------------
 with right:
-    top = view["OZONEPM_AQI"].max()
-    name, hexc = cat(top)
-    worst = ranked.iloc[0].SiteName if len(ranked) else "–"
-    st.markdown(f'<div class="panel"><div class="label">Highest AQI in view</div>'
-                f'<div class="big" style="color:{hexc}">{int(top) if pd.notna(top) else "–"}</div>'
-                f'<div class="label">{name} · {worst}</div></div>', unsafe_allow_html=True)
+    r1, r2 = st.columns(2)
+    for col, label, fld in [(r1, "PM2.5 AQI", "PM25_AQI"), (r2, "Ozone AQI", "OZONE_AQI")]:
+        with col:
+            v = view[fld].max()
+            with st.container(height=330, border=True):
+                st.markdown(f'<div class="label">Highest {label}</div>'
+                            f'<div class="big" style="color:{cat(v)[1]};font-size:2rem">{fmt(v)}</div>'
+                            + ranked_rows(view, fld, two_line=True), unsafe_allow_html=True)
 
     hourly = view_df.dropna(subset=["OZONEPM_AQI"]).copy()
-    hourly["hour"] = hourly["ValidTime"].dt.floor("h")
-    trend = hourly.groupby("hour").agg(max_aqi=("OZONEPM_AQI", "max"),
-                                       pm25=("PM25_AQI", "max"),
-                                       ozone=("OZONE_AQI", "max"))
-
-    # 1) 24-hour peak  2) change vs ~24 h ago
-    c1, c2 = st.columns(2)
-    if len(trend):
-        peak_t, peak_v = trend["max_aqi"].idxmax(), trend["max_aqi"].max()
-        c1.markdown(f'<div class="panel"><div class="label">24-h peak</div>'
-                    f'<div class="big" style="color:{cat(peak_v)[1]};font-size:1.8rem">{int(peak_v)}</div>'
-                    f'<div class="label">{peak_t.strftime("%a %I %p")}</div></div>',
-                    unsafe_allow_html=True)
-        change = trend["max_aqi"].iloc[-1] - trend["max_aqi"].iloc[0]
-        arrow, colr = ("▲", "#FF7E00") if change > 0 else ("▼", "#00E400") if change < 0 else ("■", "#bbb")
-        c2.markdown(f'<div class="panel"><div class="label">Change since 24 h ago</div>'
-                    f'<div class="big" style="color:{colr};font-size:1.8rem">{arrow} {abs(int(change))}</div>'
-                    f'<div class="label">highest AQI</div></div>', unsafe_allow_html=True)
-
-    # 3) Which pollutant is driving it  4) What residents should do
-    pm, oz = view["PM25_AQI"].max(), view["OZONE_AQI"].max()
-    driver = "PM2.5 (fine particles)" if (pd.notna(pm) and (pd.isna(oz) or pm >= oz)) else "Ozone (smog)"
-    st.markdown(f'<div class="panel"><div class="label">Main pollutant</div>'
-                f'<div style="text-align:center;font-size:1.3rem;font-weight:700;color:#fff">{driver}</div>'
-                f'<div class="label">PM2.5 AQI {int(pm) if pd.notna(pm) else "–"} · '
-                f'Ozone AQI {int(oz) if pd.notna(oz) else "–"}</div>'
-                f'<div class="label" style="margin-top:8px;color:{hexc}">{ADVICE[name]}</div></div>',
-                unsafe_allow_html=True)
-
-    st.markdown('<div class="label">Highest AQI · last 24 hours</div>', unsafe_allow_html=True)
-    st.altair_chart(aqi_chart(trend["max_aqi"], height=230), width="stretch")
-
-st.markdown('<div class="note">AirNow data are preliminary and not fully verified. '
-            'Circle size and color = Ozone & PM AQI (EPA categories). '
-            'Cards, list and charts follow the map view.</div>',
-            unsafe_allow_html=True)
+    hourly["hour"] = hourly["ValidTime"].dt.floor("h").dt.tz_localize(None)
+    trend = hourly.groupby("hour", as_index=False)["OZONEPM_AQI"].max()
+    trend["Category"] = trend["OZONEPM_AQI"].apply(lambda a: cat(a)[0])
+    with st.container(height=300, border=True):
+        if len(trend):
+            pk = trend.loc[trend["OZONEPM_AQI"].idxmax()]
+            st.markdown(f'<div class="label" style="padding-bottom:10px">Highest AQI per hour · 24-h peak '
+                        f'<b style="color:{cat(pk.OZONEPM_AQI)[1]}">{int(pk.OZONEPM_AQI)}</b> '
+                        f'at {pk.hour.strftime("%I %p")}</div>', unsafe_allow_html=True)
+            order = [c for _, c, _ in CATS]
+            bars = alt.Chart(trend).mark_bar(width={"band": 0.8}).encode(
+                x=alt.X("yearmonthdatehours(hour):T", title=None,
+                        axis=alt.Axis(format="%I %p", labelColor="#ccc")),
+                y=alt.Y("OZONEPM_AQI:Q", title=None, axis=alt.Axis(labelColor="#ccc")),
+                color=alt.Color("Category:N", legend=None,
+                                scale=alt.Scale(domain=order, range=[h for _, _, h in CATS])),
+                tooltip=[alt.Tooltip("hour:T", title="Time", format="%b %d, %I %p"),
+                         alt.Tooltip("OZONEPM_AQI:Q", title="AQI"), "Category"],
+            ).properties(height=230).configure(background="transparent")
+            st.altair_chart(bars, width="stretch")
