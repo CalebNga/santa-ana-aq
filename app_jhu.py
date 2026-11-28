@@ -180,7 +180,7 @@ with map_slot:
             fill_opacity=0.25 if pd.isna(v) else 0.7,
             popup=folium.Popup(f"<b>{r.SiteName}</b><br>{metric}: {fmt(v)}<br>{name}", max_width=220),
         ).add_to(m)
-    out = st_folium(m, height=520, use_container_width=True, key="map",
+    out = st_folium(m, height=585, use_container_width=True, key="map",
                     returned_objects=["bounds"])
 
 # Filter everything to the map view (like ArcGIS "filter by map extent")
@@ -199,7 +199,7 @@ with left:
     st.markdown(f'<div class="panel"><div class="label">Highest {metric}</div>'
                 f'<div class="big" style="color:{cat(top)[1]}">{fmt(top)}</div></div>',
                 unsafe_allow_html=True)
-    with st.container(height=455, border=True):
+    with st.container(height=520, border=True):
         st.markdown(f'<div class="label">{metric} by Station</div>' + ranked_rows(view, field),
                     unsafe_allow_html=True)
     st.markdown(f'<div class="panel"><div class="label">Last Updated (Pacific)</div>'
@@ -226,7 +226,7 @@ with right:
     for col, label, fld in [(r1, "PM2.5 AQI", "PM25_AQI"), (r2, "Ozone AQI", "OZONE_AQI")]:
         with col:
             v = view[fld].max()
-            with st.container(height=330, border=True):
+            with st.container(height=385, border=True):
                 st.markdown(f'<div class="label">Highest {label}</div>'
                             f'<div class="big" style="color:{cat(v)[1]};font-size:2rem">{fmt(v)}</div>'
                             + ranked_rows(view, fld, two_line=True), unsafe_allow_html=True)
@@ -235,7 +235,7 @@ with right:
     hourly["hour"] = hourly["ValidTime"].dt.floor("h").dt.tz_localize(None)
     trend = hourly.groupby("hour", as_index=False)["OZONEPM_AQI"].max()
     trend["Category"] = trend["OZONEPM_AQI"].apply(lambda a: cat(a)[0])
-    with st.container(height=300, border=True):
+    with st.container(height=330, border=True):
         if len(trend):
             pk = trend.loc[trend["OZONEPM_AQI"].idxmax()]
             st.markdown(f'<div class="label" style="padding-bottom:10px">Highest AQI per hour · 24-h peak '
@@ -250,5 +250,5 @@ with right:
                                 scale=alt.Scale(domain=order, range=[h for _, _, h in CATS])),
                 tooltip=[alt.Tooltip("hour:T", title="Time", format="%b %d, %I %p"),
                          alt.Tooltip("OZONEPM_AQI:Q", title="AQI"), "Category"],
-            ).properties(height=230).configure(background="transparent")
+            ).properties(height=255).configure(background="transparent")
             st.altair_chart(bars, width="stretch")
