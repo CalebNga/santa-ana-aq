@@ -117,14 +117,14 @@ st.set_page_config(page_title="California Air Quality", layout="wide")
 st.markdown("""
 <style>
   .stApp {background:#1b1b1b;}
-  .block-container {padding-top:3.5rem; padding-bottom:0;}  /* clear Streamlit's top bar */
+  .block-container {padding-top:3rem; padding-bottom:0;}  /* clear Streamlit's top bar */
   header[data-testid="stHeader"] {background:#1b1b1b;}
-  .panel {background:#222; border:1px solid #333; padding:10px 14px; margin-bottom:10px;}
+  .panel {background:#222; border:1px solid #333; padding:8px 12px; margin-bottom:8px;}
   .label {color:#bbb; font-size:0.85rem; text-align:center;}
   .big {font-size:2.6rem; font-weight:700; text-align:center; line-height:1.1;}
   .row {border-bottom:1px solid #333; padding:4px 0; font-size:0.9rem; color:#ddd;}
   .row b {display:inline-block; min-width:42px;}
-  .head {background:#2b2b2b; color:#fff; padding:8px 14px; font-size:1.4rem;
+  .head {background:#2b2b2b; color:#fff; padding:6px 14px; font-size:1.3rem;
          border:1px solid #333; margin-bottom:10px;}
   .note {color:#888; font-size:0.75rem;}
 </style>
@@ -167,7 +167,7 @@ with center:
                 f"<b>{r.SiteName}</b><br>AQI {'–' if pd.isna(aqi) else int(aqi)}"
                 f"<br>{r.category}", max_width=220),
         ).add_to(m)
-    out = st_folium(m, height=560, use_container_width=True,
+    out = st_folium(m, height=470, use_container_width=True,
                     key="map", returned_objects=["bounds"])
 
 # Filter everything to the current map view (like ArcGIS "filter by map extent")
@@ -193,18 +193,25 @@ ADVICE = {
     "No data": "No current readings in this area.",
 }
 
-with center:   # share of stations in each category (more meaningful than raw counts)
-    counts = view["category"].value_counts()
-    total = max(int(view["OZONEPM_AQI"].notna().sum()), 1)
-    cols = st.columns(4)
-    for col, (name, hexc) in zip(cols, [("Good", "#00E400"), ("Moderate", "#FFFF00"),
-                                        ("Unhealthy for Sensitive Groups", "#FF7E00"),
-                                        ("Unhealthy", "#FF0000")]):
-        k = int(counts.get(name, 0))
-        col.markdown(f'<div class="panel"><div class="label">{name}</div>'
-                     f'<div class="big" style="color:{hexc};font-size:1.8rem">'
-                     f'{round(100 * k / total)}%</div>'
-                     f'<div class="label">{k} stations</div></div>', unsafe_allow_html=True)
+with center:   # donut: share of stations by category (replaces the 4 count cards)
+    order = [n for _, n, _ in CATS]
+    shares = (view.dropna(subset=["OZONEPM_AQI"])["category"]
+                  .value_counts().reindex(order).dropna().reset_index())
+    shares.columns = ["Category", "Stations"]
+    pct = (100 * shares["Stations"] / shares["Stations"].sum()).round(0).astype(int)
+    shares["Label"] = shares["Category"] + "  " + pct.astype(str) + "%"
+    colors = dict((n, h) for _, n, h in CATS)
+    donut = alt.Chart(shares).mark_arc(innerRadius=45, stroke="#1b1b1b", strokeWidth=2).encode(
+        theta=alt.Theta("Stations:Q"),
+        color=alt.Color("Label:N",
+                        scale=alt.Scale(domain=list(shares["Label"]),
+                                        range=[colors[c] for c in shares["Category"]]),
+                        legend=alt.Legend(orient="right", title="Stations in view by AQI category",
+                                          labelFontSize=13, titleFontSize=12, symbolSize=180)),
+        order=alt.Order("Stations:Q", sort="descending"),
+        tooltip=["Category", "Stations"],
+    ).properties(height=170)
+    st.altair_chart(donut, width="stretch")
 
 ranked = view.dropna(subset=["OZONEPM_AQI"]).sort_values("OZONEPM_AQI", ascending=False)
 
@@ -217,7 +224,7 @@ with left:
         f'<div class="row"><b style="color:{r.hex}">{int(r.OZONEPM_AQI)}</b> {r.SiteName}</div>'
         for r in ranked.itertuples())
     st.markdown('<div class="label">Stations by AQI</div>', unsafe_allow_html=True)
-    with st.container(height=520):
+    with st.container(height=530):
         st.markdown(rows or '<div class="note">No stations in view.</div>',
                     unsafe_allow_html=True)
 
@@ -262,45 +269,7 @@ with right:
                 unsafe_allow_html=True)
 
     st.markdown('<div class="label">Highest AQI · last 24 hours</div>', unsafe_allow_html=True)
-    st.altair_chart(aqi_chart(trend["max_aqi"], height=300), width="stretch")
-
-# ---------------- BOTTOM ROW: donut + PM2.5 vs Ozone ----------------
-st.markdown("<br>", unsafe_allow_html=True)
-b1, b2 = st.columns([1.2, 2.8])
-
-with b1:
-    st.markdown('<div class="label">Share of stations by AQI category</div>', unsafe_allow_html=True)
-    order = [n for _, n, _ in CATS]
-    shares = (view.dropna(subset=["OZONEPM_AQI"])["category"]
-                  .value_counts().reindex(order).dropna().reset_index())
-    shares.columns = ["Category", "Stations"]
-    shares["Percent"] = (100 * shares["Stations"] / shares["Stations"].sum()).round(0)
-    donut = alt.Chart(shares).mark_arc(innerRadius=70, stroke="#1b1b1b", strokeWidth=2).encode(
-        theta=alt.Theta("Stations:Q"),
-        color=alt.Color("Category:N",
-                        scale=alt.Scale(domain=order, range=[h for _, _, h in CATS]),
-                        legend=alt.Legend(orient="bottom", columns=2, title=None)),
-        order=alt.Order("Stations:Q", sort="descending"),
-        tooltip=["Category", "Stations", alt.Tooltip("Percent:Q", format=".0f", title="%")],
-    ).properties(height=320)
-    st.altair_chart(donut, width="stretch")
-
-with b2:
-    st.markdown('<div class="label">PM2.5 vs Ozone · highest AQI per hour (in view)</div>',
-                unsafe_allow_html=True)
-    long = (trend[["pm25", "ozone"]]
-              .rename(columns={"pm25": "PM2.5", "ozone": "Ozone"})
-              .reset_index().melt("hour", var_name="Pollutant", value_name="AQI").dropna())
-    long["hour"] = long["hour"].dt.tz_localize(None)
-    poll = alt.Chart(long).mark_line(strokeWidth=2.5, point=alt.OverlayMarkDef(size=45, filled=True)).encode(
-        x=alt.X("hour:T", title="Time (Pacific)", axis=alt.Axis(format="%I %p")),
-        y=alt.Y("AQI:Q", title="AQI"),
-        color=alt.Color("Pollutant:N", scale=alt.Scale(domain=["PM2.5", "Ozone"],
-                                                       range=["#FF4B4B", "#4FC3F7"]),
-                        legend=alt.Legend(orient="top", title=None)),
-        tooltip=[alt.Tooltip("hour:T", title="Time", format="%b %d, %I %p"), "Pollutant", "AQI"],
-    ).properties(height=340)
-    st.altair_chart(poll, width="stretch")
+    st.altair_chart(aqi_chart(trend["max_aqi"], height=230), width="stretch")
 
 st.markdown('<div class="note">AirNow data are preliminary and not fully verified. '
             'Circle size and color = Ozone & PM AQI (EPA categories). '
