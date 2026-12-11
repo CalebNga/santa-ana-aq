@@ -1,15 +1,16 @@
 """
-Santa Ana Air Quality Dashboard  ·  Calidad del Aire en Santa Ana
--------------------------------------------------------------------
-A resident-focused dashboard for ONE area of interest: Santa Ana, CA.
+Santa Ana Air Quality - RASTER dashboard (Streamlit)
+-----------------------------------------------------
+Turns live EPA AirNow station readings into a continuous raster surface (~500 m cells)
+over Santa Ana / Orange County using inverse-distance weighting (IDW).
 
-  * The map is locked to the area of interest (Orange County) - no global/state view.
-  * "Santa Ana right now": Santa Ana has no regulatory monitor inside the city, so the AQI is
-    ESTIMATED from nearby EPA AirNow stations with inverse-distance weighting (closer = more weight).
-  * Plain-language health advice, EPA colors, English / Español.
-  * Click a station on the map, or search it, to see its details and its own 24-hour chart.
+  * Map: color raster (EPA AQI colors) + stations on top, locked to the area of interest
+  * Controls: pollutant, hour of day (last 24 h), raster opacity
+  * Click anywhere on the map -> estimated AQI at that exact spot + nearest stations
+  * Area summary: Santa Ana value, area max / mean, % of area in each AQI category
+  * Chart: Santa Ana estimate per hour (selected hour highlighted)
 
-Run locally:  python -m streamlit run app.py
+No API keys needed. Run locally:  python -m streamlit run app_raster.py
 """
 import altair as alt
 import folium
@@ -17,35 +18,36 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from folium.plugins import Geocoder
 from streamlit_folium import st_folium
 
 # ===============================================================
-# 1. AREA OF INTEREST
+# 1. AREA OF INTEREST + GRID
 # ===============================================================
-SA_LAT, SA_LON = 33.7455, -117.8677          # Santa Ana (city center)
-AOI = {"w": -118.20, "s": 33.45, "e": -117.45, "n": 34.00}   # Orange County + nearby stations
-EST_RADIUS_KM = 25                            # stations used for the Santa Ana estimate
-BBOX = f"{AOI['w']},{AOI['s']},{AOI['e']},{AOI['n']}"
+SA_LAT, SA_LON = 33.7455, -117.8677                          # Santa Ana
+AOI = {"w": -118.15, "s": 33.50, "e": -117.55, "n": 33.98}   # raster extent
+CELL = 0.005                                                 # degrees (~500 m)
+FETCH = {"w": -118.45, "s": 33.30, "e": -117.20, "n": 34.20} # wider box: stations near the edges
 URL = ("https://services.arcgis.com/cJ9YHowT8TU7DUyn/ArcGIS/rest/services/"
        "Air_Now_Monitor_Data_Public/FeatureServer/0/query")
+FIELDS = {"Overall AQI": "OZONEPM_AQI", "PM2.5 AQI": "PM25_AQI", "Ozone AQI": "OZONE_AQI"}
+
+LONS = np.arange(AOI["w"] + CELL / 2, AOI["e"], CELL)        # cell centers
+LATS = np.arange(AOI["n"] - CELL / 2, AOI["s"], -CELL)       # north -> south (image row order)
+GLON, GLAT = np.meshgrid(LONS, LATS)
 
 
 # ===============================================================
-# 2. DATA (EPA AirNow, last 24 hours, area of interest only)
+# 2. DATA
 # ===============================================================
-@st.cache_data(ttl=1800)   # refresh at most every 30 minutes
+@st.cache_data(ttl=1800)
 def load_data() -> pd.DataFrame:
     rows, offset = [], 0
+    bbox = f"{FETCH['w']},{FETCH['s']},{FETCH['e']},{FETCH['n']}"
     while True:
-        params = {
-            "where": "1=1", "geometry": BBOX,
-            "geometryType": "esriGeometryEnvelope", "inSR": 4326,
-            "spatialRel": "esriSpatialRelIntersects",
-            "outFields": "SiteName,OZONEPM_AQI,PM25_AQI,OZONE_AQI,ValidTime",
-            "outSR": 4326, "f": "json",
-            "resultOffset": offset, "resultRecordCount": 2000,
-        }
+        params = {"where": "1=1", "geometry": bbox, "geometryType": "esriGeometryEnvelope",
+                  "inSR": 4326, "spatialRel": "esriSpatialRelIntersects",
+                  "outFields": "SiteName,OZONEPM_AQI,PM25_AQI,OZONE_AQI,ValidTime",
+                  "outSR": 4326, "f": "json", "resultOffset": offset, "resultRecordCount": 2000}
         r = requests.get(URL, params=params, timeout=60)
         r.raise_for_status()
         js = r.json()
@@ -58,134 +60,82 @@ def load_data() -> pd.DataFrame:
         if not js.get("exceededTransferLimit") or not feats:
             break
         offset += len(feats)
-
     df = pd.DataFrame(rows)
     if df.empty:
         return df
     df["ValidTime"] = (pd.to_datetime(df["ValidTime"], unit="ms", utc=True)
                          .dt.tz_convert("America/Los_Angeles"))
-    for c in ["OZONEPM_AQI", "PM25_AQI", "OZONE_AQI"]:
+    df["hour"] = df["ValidTime"].dt.floor("h")
+    for c in FIELDS.values():
         df[c] = pd.to_numeric(df[c], errors="coerce")
-        df.loc[df[c] < 0, c] = np.nan          # negative = no data
+        df.loc[df[c] < 0, c] = np.nan
     df["SiteName"] = df["SiteName"].fillna("").replace("", "Unnamed station")
-    df["dist_km"] = haversine_km(df["lat"], df["lon"], SA_LAT, SA_LON)
     return df
 
 
-def haversine_km(lat, lon, lat0, lon0):
-    lat, lon = np.radians(lat.astype(float)), np.radians(lon.astype(float))
-    lat0, lon0 = np.radians(lat0), np.radians(lon0)
-    a = np.sin((lat - lat0) / 2) ** 2 + np.cos(lat) * np.cos(lat0) * np.sin((lon - lon0) / 2) ** 2
-    return 6371 * 2 * np.arcsin(np.sqrt(a))
-
-
-def idw(frame, col, max_km=EST_RADIUS_KM):
-    """Inverse-distance-weighted value at Santa Ana from stations within max_km."""
-    f = frame.dropna(subset=[col])
-    f = f[f["dist_km"] <= max_km]
-    if f.empty:
-        return np.nan, 0
-    w = 1 / np.maximum(f["dist_km"], 1.0) ** 2
-    return float((w * f[col]).sum() / w.sum()), len(f)
-
-
 # ===============================================================
-# 3. AQI CATEGORIES, COLORS, ADVICE (EPA) + LANGUAGE
+# 3. RASTER: IDW interpolation on the grid
 # ===============================================================
-CATS = [
-    (50, "Good", "#00E400"),
-    (100, "Moderate", "#FFFF00"),
-    (150, "Unhealthy for Sensitive Groups", "#FF7E00"),
-    (200, "Unhealthy", "#FF0000"),
-    (300, "Very Unhealthy", "#8F3F97"),
-    (9999, "Hazardous", "#7E0023"),
-]
+def km_between(lat1, lon1, lat2, lon2):
+    """Approximate distance in km (good enough at city scale)."""
+    dy = (lat1 - lat2) * 111.0
+    dx = (lon1 - lon2) * 111.0 * np.cos(np.radians(SA_LAT))
+    return np.sqrt(dx ** 2 + dy ** 2)
 
 
-def cat(aqi):
-    if aqi is None or pd.isna(aqi):
-        return "No data", "#777777"
-    for lim, name, hexc in CATS:
-        if aqi <= lim:
-            return name, hexc
+def idw_grid(pts: pd.DataFrame, col: str, power: float = 2.0) -> np.ndarray:
+    """Return a 2-D array (rows = LATS, cols = LONS) of IDW-interpolated values."""
+    p = pts.dropna(subset=[col])
+    if p.empty:
+        return np.full(GLAT.shape, np.nan)
+    d = km_between(GLAT[..., None], GLON[..., None], p["lat"].values, p["lon"].values)
+    w = 1.0 / np.maximum(d, 0.5) ** power
+    return (w * p[col].values).sum(-1) / w.sum(-1)
 
 
-T = {
-    "EN": {
-        "title": "Santa Ana Air Quality",
-        "sub": "Live EPA AirNow data · Orange County, CA",
-        "now": "Santa Ana right now",
-        "est": "Estimated from {n} stations within {r} km · nearest: {near} ({d} km)",
-        "noest": "No station within {r} km is reporting right now.",
-        "main": "Main pollutant",
-        "pm": "PM2.5 (fine particles)", "oz": "Ozone (smog)",
-        "pm_short": "PM2.5 AQI", "oz_short": "Ozone AQI",
-        "peak": "24-h peak", "chg": "Change vs 24 h ago",
-        "better": "better", "worse": "worse", "same": "no change",
-        "stations": "Stations by AQI · distance from Santa Ana",
-        "chart": "Santa Ana estimated AQI per hour",
-        "chart_sel": "{s} · AQI per hour",
-        "updated": "Last updated",
-        "search": "🔍 Search a station…", "reset": "↺ Reset",
-        "tabs": ["Overall AQI", "PM2.5", "Ozone"],
-        "legend": "AQI scale",
-        "selected": "Selected station",
-        "lastread": "last reading", "vs24": "vs 24 h ago",
-        "note": ("Data: EPA AirNow (preliminary, not regulatory). Santa Ana value is an estimate "
-                 "from nearby monitors. Click a circle or search a station for details."),
-        "no_view": "No stations in view.",
-        "time": "Time", "aqi": "AQI", "category": "Category",
-    },
-    "ES": {
-        "title": "Calidad del Aire en Santa Ana",
-        "sub": "Datos en vivo de EPA AirNow · Condado de Orange, CA",
-        "now": "Santa Ana ahora",
-        "est": "Estimado con {n} estaciones a menos de {r} km · más cercana: {near} ({d} km)",
-        "noest": "Ninguna estación a menos de {r} km está reportando ahora.",
-        "main": "Contaminante principal",
-        "pm": "PM2.5 (partículas finas)", "oz": "Ozono (smog)",
-        "pm_short": "ICA PM2.5", "oz_short": "ICA Ozono",
-        "peak": "Máximo 24 h", "chg": "Cambio vs hace 24 h",
-        "better": "mejor", "worse": "peor", "same": "sin cambio",
-        "stations": "Estaciones por ICA · distancia de Santa Ana",
-        "chart": "ICA estimado en Santa Ana por hora",
-        "chart_sel": "{s} · ICA por hora",
-        "updated": "Última actualización",
-        "search": "🔍 Buscar estación…", "reset": "↺ Reiniciar",
-        "tabs": ["ICA general", "PM2.5", "Ozono"],
-        "legend": "Escala del ICA",
-        "selected": "Estación seleccionada",
-        "lastread": "última lectura", "vs24": "vs hace 24 h",
-        "note": ("Datos: EPA AirNow (preliminares, no regulatorios). El valor de Santa Ana es un "
-                 "estimado de monitores cercanos. Haga clic en un círculo o busque una estación."),
-        "no_view": "No hay estaciones en la vista.",
-        "time": "Hora", "aqi": "ICA", "category": "Categoría",
-    },
-}
-CAT_ES = {"Good": "Buena", "Moderate": "Moderada",
-          "Unhealthy for Sensitive Groups": "Insalubre para grupos sensibles",
-          "Unhealthy": "Insalubre", "Very Unhealthy": "Muy insalubre",
-          "Hazardous": "Peligrosa", "No data": "Sin datos"}
+def idw_point(pts: pd.DataFrame, col: str, lat: float, lon: float, power: float = 2.0):
+    p = pts.dropna(subset=[col])
+    if p.empty:
+        return np.nan
+    d = km_between(lat, lon, p["lat"].values, p["lon"].values)
+    w = 1.0 / np.maximum(d, 0.5) ** power
+    return float((w * p[col].values).sum() / w.sum())
+
+
+# EPA AQI colors, blended smoothly between breakpoints
+BREAKS = np.array([0, 50, 100, 150, 200, 300, 500])
+RGB = np.array([[0, 228, 0], [0, 228, 0], [255, 255, 0], [255, 126, 0],
+                [255, 0, 0], [143, 63, 151], [126, 0, 35]])
+CATS = [(50, "Good", "#00E400"), (100, "Moderate", "#FFFF00"),
+        (150, "Unhealthy for Sensitive Groups", "#FF7E00"), (200, "Unhealthy", "#FF0000"),
+        (300, "Very Unhealthy", "#8F3F97"), (9999, "Hazardous", "#7E0023")]
 ADVICE = {
-    "EN": {
-        "Good": "Air is clean. A good day to be active outside.",
-        "Moderate": "Acceptable for most people. Unusually sensitive people may want to ease off long or hard outdoor activity.",
-        "Unhealthy for Sensitive Groups": "Children, older adults, and people with asthma, heart or lung disease should cut back on long or hard outdoor activity.",
-        "Unhealthy": "Everyone should reduce long or hard outdoor activity; sensitive groups should avoid it.",
-        "Very Unhealthy": "Everyone should avoid long or hard outdoor activity.",
-        "Hazardous": "Everyone should avoid outdoor activity.",
-        "No data": "No current readings nearby.",
-    },
-    "ES": {
-        "Good": "El aire está limpio. Buen día para actividades al aire libre.",
-        "Moderate": "Aceptable para la mayoría. Las personas muy sensibles pueden reducir las actividades largas o intensas al aire libre.",
-        "Unhealthy for Sensitive Groups": "Niños, adultos mayores y personas con asma o enfermedades del corazón o los pulmones deben reducir las actividades largas o intensas al aire libre.",
-        "Unhealthy": "Todos deben reducir las actividades largas o intensas al aire libre; los grupos sensibles deben evitarlas.",
-        "Very Unhealthy": "Todos deben evitar las actividades largas o intensas al aire libre.",
-        "Hazardous": "Todos deben evitar las actividades al aire libre.",
-        "No data": "No hay lecturas actuales cerca.",
-    },
+    "Good": "Air is clean. A good day to be active outside.",
+    "Moderate": "Acceptable for most people. Unusually sensitive people may want to ease off long or hard outdoor activity.",
+    "Unhealthy for Sensitive Groups": "Children, older adults, and people with asthma, heart or lung disease should cut back on long or hard outdoor activity.",
+    "Unhealthy": "Everyone should reduce long or hard outdoor activity; sensitive groups should avoid it.",
+    "Very Unhealthy": "Everyone should avoid long or hard outdoor activity.",
+    "Hazardous": "Everyone should avoid outdoor activity.",
+    "No data": "No readings available.",
 }
+
+
+def cat(v):
+    if v is None or pd.isna(v):
+        return "No data", "#777777"
+    for lim, name, h in CATS:
+        if v <= lim:
+            return name, h
+
+
+def to_rgba(grid: np.ndarray, alpha: float) -> np.ndarray:
+    """Values -> RGBA image (uint8) using the EPA color ramp."""
+    v = np.clip(grid, 0, 500)
+    img = np.zeros(grid.shape + (4,), dtype=np.uint8)
+    for k in range(3):
+        img[..., k] = np.interp(v, BREAKS, RGB[:, k])
+    img[..., 3] = np.where(np.isnan(grid), 0, int(alpha * 255))
+    return img
 
 
 def fmt(v):
@@ -193,9 +143,9 @@ def fmt(v):
 
 
 # ===============================================================
-# 4. PAGE STYLE (dark, JHU-like panels)
+# 4. PAGE
 # ===============================================================
-st.set_page_config(page_title="Santa Ana Air Quality", page_icon="🌫️", layout="wide")
+st.set_page_config(page_title="Santa Ana Air Quality · Raster", page_icon="🗺️", layout="wide")
 st.markdown("""
 <style>
   .stApp {background:#000;}
@@ -204,24 +154,18 @@ st.markdown("""
   div[data-testid="stHorizontalBlock"] {gap:0.4rem;}
   div[data-testid="stVerticalBlock"] {gap:0.4rem;}
   .panel {background:#1c1c1c; border:1px solid #3a3a3a; padding:6px 10px; text-align:center;}
-  .label {color:#ddd; font-size:0.85rem; text-align:center;}
+  .label {color:#ddd; font-size:0.85rem;}
   .small {color:#aaa; font-size:0.76rem;}
-  .big {font-size:2.2rem; font-weight:700; line-height:1.1; text-align:center;}
-  .hero {font-size:4.2rem; font-weight:800; line-height:1; text-align:center;}
-  .row {border-bottom:1px solid #333; padding:3px 2px; font-size:0.86rem; text-align:left;}
-  .row b {display:inline-block; min-width:34px;}
-  .name {color:#eee;}
-  .head {background:#1c1c1c; border:1px solid #3a3a3a; color:#fff; padding:3px 12px;
-         font-size:1.25rem;}
+  .big {font-size:2.1rem; font-weight:700; line-height:1.1;}
+  .hero {font-size:4rem; font-weight:800; line-height:1;}
+  .head {background:#1c1c1c; border:1px solid #3a3a3a; color:#fff; padding:3px 12px; font-size:1.25rem;}
   .head span {color:#aaa; font-size:0.8rem;}
-  .note {color:#aaa; font-size:0.78rem; text-align:left;}
-  .legend {display:flex; height:14px; border:1px solid #3a3a3a;}
+  .bar {display:flex; align-items:center; gap:6px; font-size:0.78rem; color:#ddd; margin:3px 0; text-align:left;}
+  .bar .track {flex:1; background:#2a2a2a; height:12px;}
+  .legend {display:flex; height:12px; border:1px solid #3a3a3a;}
   .legend div {flex:1;}
-  .legend-lbl {display:flex; font-size:0.68rem; color:#ccc;}
-  .legend-lbl div {flex:1; text-align:center;}
   div[data-testid="stVerticalBlockBorderWrapper"] {background:#1c1c1c; border-color:#3a3a3a !important;
          border-radius:0 !important;}
-  div[role="radiogroup"] {justify-content:center;}
 </style>
 """, unsafe_allow_html=True)
 
@@ -230,244 +174,151 @@ if df.empty:
     st.error("No data returned from EPA AirNow. Please try again later.")
     st.stop()
 
-latest = (df.sort_values("ValidTime").groupby("SiteName", as_index=False).tail(1)
-            .reset_index(drop=True))
-updated = df["ValidTime"].max()
-ss = st.session_state
-
-
-def reset_view():
-    ss["search"] = None
-    ss["selected"] = None
-    ss["ver"] = ss.get("ver", 0) + 1     # fresh map = back to the default Santa Ana view
-
-
-# ---------------- HEADER: title · language · search · reset ----------------
-h1, h2, h3, h4 = st.columns([2.7, 0.75, 1.1, 0.45])
-lang = h2.radio("Language", ["EN", "ES"], horizontal=True, label_visibility="collapsed",
-                format_func=lambda x: "English" if x == "EN" else "Español")
-L = T[lang]
-catname = (lambda n: CAT_ES[n]) if lang == "ES" else (lambda n: n)
-h1.markdown(f'<div class="head">{L["title"]} &nbsp;<span>{L["sub"]}</span></div>',
+hours = sorted(df["hour"].dropna().unique())
+st.markdown('<div class="head">Santa Ana Air Quality · Raster view '
+            '<span>&nbsp;IDW surface from live EPA AirNow stations · ~500 m cells</span></div>',
             unsafe_allow_html=True)
-searched = h3.selectbox("Search", sorted(latest["SiteName"].unique()), index=None,
-                        placeholder=L["search"], label_visibility="collapsed", key="search")
-h4.button(L["reset"], on_click=reset_view, use_container_width=True)
-map_key = f"map_{ss.get('ver', 0)}"
 
-if searched and searched != ss.get("prev_search"):
-    ss["selected"] = searched
-ss["prev_search"] = searched
-picked = ss.get("selected")
-picked_row = latest[latest["SiteName"] == picked].head(1) if picked else latest.iloc[0:0]
+left, center, right = st.columns([1.1, 2.9, 1.45])
 
-left, center, right = st.columns([1.2, 2.75, 1.55])
-
-# ===============================================================
-# CENTER: map locked to the area of interest + tabs + legend
-# ===============================================================
-FIELDS = {L["tabs"][0]: "OZONEPM_AQI", L["tabs"][1]: "PM25_AQI", L["tabs"][2]: "OZONE_AQI"}
+# ---------------- controls (under the map) ----------------
 with center:
     map_slot = st.container()
-    tab = st.radio("Map", list(FIELDS), horizontal=True, label_visibility="collapsed")
-    field = FIELDS[tab]
+    c1, c2, c3 = st.columns([1.5, 2.2, 1])
+    metric = c1.radio("Pollutant", list(FIELDS), horizontal=True, label_visibility="collapsed")
+    field = FIELDS[metric]
+    hour_txt = c2.select_slider("Hour", options=[pd.Timestamp(h).isoformat() for h in hours],
+                                value=pd.Timestamp(hours[-1]).isoformat(),
+                                format_func=lambda h: pd.Timestamp(h).strftime("%a %I %p"),
+                                label_visibility="collapsed")
+    hour = pd.Timestamp(hour_txt)
+    alpha = c3.slider("Opacity", 0.2, 0.9, 0.6, 0.05, label_visibility="collapsed")
 
+# stations reporting in the chosen hour (one value per station)
+pts = (df[df["hour"] == hour].sort_values("ValidTime")
+         .groupby("SiteName", as_index=False).tail(1))
+grid = idw_grid(pts, field)
+sa_val = idw_point(pts, field, SA_LAT, SA_LON)
+
+# ---------------- map: raster overlay + stations ----------------
 with map_slot:
-    m = folium.Map(
-        location=[SA_LAT, SA_LON], zoom_start=11, min_zoom=10, max_zoom=15,
-        max_bounds=True, min_lat=AOI["s"], max_lat=AOI["n"], min_lon=AOI["w"], max_lon=AOI["e"],
-        control_scale=True,
-        tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
-               "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
-        attr="Esri, HERE, Garmin, © OpenStreetMap contributors",
-    )
-    # estimate radius around Santa Ana + Santa Ana label
-    folium.Circle([SA_LAT, SA_LON], radius=EST_RADIUS_KM * 1000, color="#4FC3F7", weight=1,
-                  dash_array="6", fill=False,
-                  tooltip=f"{EST_RADIUS_KM} km").add_to(m)
-    folium.Marker(
-        [SA_LAT, SA_LON],
-        icon=folium.DivIcon(html='<div style="color:#4FC3F7;font-size:22px;'
-                                 'text-shadow:0 0 4px #000;transform:translate(-8px,-14px)">★</div>'),
-        tooltip="Santa Ana",
+    m = folium.Map(location=[SA_LAT, SA_LON], zoom_start=11, min_zoom=10, max_zoom=15,
+                   max_bounds=True, min_lat=AOI["s"], max_lat=AOI["n"],
+                   min_lon=AOI["w"], max_lon=AOI["e"], control_scale=True,
+                   tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
+                          "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
+                   attr="Esri, HERE, Garmin, © OpenStreetMap contributors")
+    folium.raster_layers.ImageOverlay(
+        image=to_rgba(grid, alpha),
+        bounds=[[AOI["s"], AOI["w"]], [AOI["n"], AOI["e"]]],
+        mercator_project=True, interactive=False, zindex=1,
     ).add_to(m)
-    for r in latest.itertuples():
+    for r in pts.itertuples():
         v = getattr(r, field)
-        cname, color = cat(v)
-        folium.CircleMarker(
-            [r.lat, r.lon], radius=5 if pd.isna(v) else max(7, min(v / 4, 26)),
-            color=color, weight=1, fill=True, fill_color=color,
-            fill_opacity=0.25 if pd.isna(v) else 0.75,
-            popup=folium.Popup(f"<b>{r.SiteName}</b><br>{tab}: {fmt(v)} · {catname(cname)}"
-                               f"<br>{r.dist_km:.0f} km", max_width=240),
-        ).add_to(m)
-    Geocoder(collapsed=True, add_marker=False, position="topright").add_to(m)
-    fly_to, fly_zoom = None, None
-    if len(picked_row):
-        pr = picked_row.iloc[0]
-        folium.CircleMarker([pr.lat, pr.lon], radius=30, color="#ffffff", weight=3,
-                            fill=False, dash_array="6").add_to(m)
-        fly_to, fly_zoom = [pr.lat, pr.lon], 12
-    out = st_folium(m, height=545, use_container_width=True, key=map_key,
-                    returned_objects=["bounds", "last_object_clicked"],
-                    center=fly_to, zoom=fly_zoom)
+        folium.CircleMarker([r.lat, r.lon], radius=5, color="#000", weight=1.5, fill=True,
+                            fill_color=cat(v)[1], fill_opacity=1,
+                            tooltip=f"{r.SiteName}: {fmt(v)} (measured)").add_to(m)
+    folium.Marker([SA_LAT, SA_LON], tooltip="Santa Ana",
+                  icon=folium.DivIcon(html='<div style="color:#4FC3F7;font-size:22px;'
+                                           'text-shadow:0 0 4px #000;transform:translate(-8px,-14px)">★</div>')
+                  ).add_to(m)
+    clicked = st.session_state.get("clicked")
+    if clicked:
+        folium.CircleMarker(clicked, radius=8, color="#fff", weight=3, fill=False).add_to(m)
+    out = st_folium(m, height=530, use_container_width=True, key="rmap",
+                    returned_objects=["last_clicked"])
 
-# map click -> select nearest station
-clk = (out or {}).get("last_object_clicked")
-if clk and clk != ss.get("prev_click"):
-    ss["prev_click"] = clk
-    d = (latest["lat"] - clk["lat"]) ** 2 + (latest["lon"] - clk["lng"]) ** 2
-    if len(d) and d.min() < 0.001:
-        ss["selected"] = latest.loc[d.idxmin(), "SiteName"]
-        st.rerun()
-
-# filter lists to the map view
-b = (out or {}).get("bounds")
-if b and b.get("_southWest") and b.get("_northEast"):
-    view = latest[latest["lat"].between(b["_southWest"]["lat"], b["_northEast"]["lat"])
-                  & latest["lon"].between(b["_southWest"]["lng"], b["_northEast"]["lng"])]
-else:
-    view = latest
+# remember where the user clicked (any spot on the raster)
+lc = (out or {}).get("last_clicked")
+if lc and [lc["lat"], lc["lng"]] != st.session_state.get("clicked"):
+    st.session_state["clicked"] = [lc["lat"], lc["lng"]]
+    st.rerun()
 
 with center:
-    # AQI legend (so anyone can read the colors)
-    names = [catname(n) for _, n, _ in CATS]
-    st.markdown(
-        f'<div class="small" style="text-align:left">{L["legend"]}: 0–50 · 51–100 · 101–150 · '
-        f'151–200 · 201–300 · 301+</div>'
-        '<div class="legend">' + "".join(f'<div style="background:{h}"></div>' for _, _, h in CATS)
-        + '</div><div class="legend-lbl">' + "".join(f"<div>{n}</div>" for n in names) + "</div>",
-        unsafe_allow_html=True)
+    st.markdown('<div class="legend">' + "".join(f'<div style="background:{h}"></div>' for _, _, h in CATS)
+                + '</div><div class="small" style="display:flex;justify-content:space-between">'
+                  '<span>0 Good</span><span>51 Moderate</span><span>101 USG</span><span>151 Unhealthy</span>'
+                  '<span>201 Very Unhealthy</span><span>301+ Hazardous</span></div>',
+                unsafe_allow_html=True)
 
-# ===============================================================
-# Santa Ana estimate (now + per hour)
-# ===============================================================
-now_aqi, n_used = idw(latest, "OZONEPM_AQI")
-now_pm, _ = idw(latest, "PM25_AQI")
-now_oz, _ = idw(latest, "OZONE_AQI")
-near = latest.dropna(subset=["OZONEPM_AQI"]).sort_values("dist_km").head(1)
-
-hourly = df.copy()
-hourly["hour"] = hourly["ValidTime"].dt.floor("h")
-_h = hourly.dropna(subset=["OZONEPM_AQI"])
-_h = _h[_h["dist_km"] <= EST_RADIUS_KM].copy()
-_h["w"] = 1 / np.maximum(_h["dist_km"], 1.0) ** 2
-_h["wv"] = _h["w"] * _h["OZONEPM_AQI"]
-est = _h.groupby("hour")[["wv", "w"]].sum()
-est = (est["wv"] / est["w"]).rename("aqi").reset_index()   # IDW estimate for each hour
-
-# ===============================================================
-# LEFT: "Santa Ana right now" + station list
-# ===============================================================
+# ---------------- LEFT: Santa Ana value + area summary ----------------
 with left:
-    cname, color = cat(now_aqi)
-    if pd.notna(now_pm) or pd.notna(now_oz):
-        main = L["pm"] if (pd.notna(now_pm) and (pd.isna(now_oz) or now_pm >= now_oz)) else L["oz"]
-    else:
-        main = "–"
-    if n_used and len(near):
-        est_txt = L["est"].format(n=n_used, r=EST_RADIUS_KM, near=near.iloc[0].SiteName,
-                                  d=f"{near.iloc[0].dist_km:.0f}")
-    else:
-        est_txt = L["noest"].format(r=EST_RADIUS_KM)
-    st.markdown(
-        f'<div class="panel" style="border-top:4px solid {color}">'
-        f'<div class="label">{L["now"]}</div>'
-        f'<div class="hero" style="color:{color}">{fmt(now_aqi)}</div>'
-        f'<div style="color:{color};font-weight:700;font-size:1.05rem">{catname(cname)}</div>'
-        f'<div class="label" style="margin-top:4px">{L["main"]}: <b style="color:#fff">{main}</b></div>'
-        f'<div style="color:#eee;font-size:0.86rem;margin:6px 2px">{ADVICE[lang][cname]}</div>'
-        f'<div class="small">{est_txt}</div></div>',
-        unsafe_allow_html=True)
+    n, c = cat(sa_val)
+    st.markdown(f'<div class="panel" style="border-top:4px solid {c}">'
+                f'<div class="label">Santa Ana · {metric}</div>'
+                f'<div class="hero" style="color:{c}">{fmt(sa_val)}</div>'
+                f'<div style="color:{c};font-weight:700">{n}</div>'
+                f'<div style="color:#eee;font-size:0.84rem;margin:6px 0">{ADVICE[n]}</div>'
+                f'<div class="small">{pd.Timestamp(hour).strftime("%a %b %d, %I %p")} · '
+                f'from {int(pts[field].notna().sum())} stations</div></div>', unsafe_allow_html=True)
 
-    rows = ""
-    for r in view.dropna(subset=[field]).sort_values(field, ascending=False).itertuples():
-        v = getattr(r, field)
-        rows += (f'<div class="row"><b style="color:{cat(v)[1]}">{int(v)}</b> '
-                 f'<span class="name">{r.SiteName}</span> '
-                 f'<span class="small">· {r.dist_km:.0f} km</span></div>')
-    with st.container(height=330, border=True):
-        st.markdown(f'<div class="label">{L["stations"]}</div>' + (rows or
-                    f'<div class="note">{L["no_view"]}</div>'), unsafe_allow_html=True)
+    valid = grid[~np.isnan(grid)]
+    a1, a2 = st.columns(2)
+    for col, label, v in [(a1, "Area max", valid.max() if valid.size else np.nan),
+                          (a2, "Area mean", valid.mean() if valid.size else np.nan)]:
+        col.markdown(f'<div class="panel"><div class="label">{label}</div>'
+                     f'<div class="big" style="color:{cat(v)[1]}">{fmt(v)}</div></div>',
+                     unsafe_allow_html=True)
 
-# ===============================================================
-# RIGHT: key numbers + hourly chart + last updated
-# ===============================================================
+    bars = ""
+    if valid.size:
+        for lim_lo, (lim, name, h) in zip([0, 50, 100, 150, 200, 300], CATS):
+            share = 100 * ((valid > lim_lo) & (valid <= lim)).mean() if lim_lo else 100 * (valid <= lim).mean()
+            if share >= 0.5:
+                bars += (f'<div class="bar"><span style="width:92px">{name if len(name) < 14 else "Unhealthy (SG)"}</span>'
+                         f'<div class="track"><div style="width:{share:.0f}%;background:{h};height:12px"></div></div>'
+                         f'<span style="width:34px;text-align:right">{share:.0f}%</span></div>')
+    with st.container(height=170, border=True):
+        st.markdown('<div class="label" style="text-align:center">Share of area by AQI category</div>'
+                    + (bars or '<div class="small">No data</div>'), unsafe_allow_html=True)
+
+# ---------------- RIGHT: clicked point + hourly chart ----------------
 with right:
-    k1, k2 = st.columns(2)
-    k1.markdown(f'<div class="panel"><div class="label">{L["pm_short"]}</div>'
-                f'<div class="big" style="color:{cat(now_pm)[1]}">{fmt(now_pm)}</div></div>',
-                unsafe_allow_html=True)
-    k2.markdown(f'<div class="panel"><div class="label">{L["oz_short"]}</div>'
-                f'<div class="big" style="color:{cat(now_oz)[1]}">{fmt(now_oz)}</div></div>',
-                unsafe_allow_html=True)
-    k3, k4 = st.columns(2)
-    if len(est):
-        pk = est.loc[est["aqi"].idxmax()]
-        k3.markdown(f'<div class="panel"><div class="label">{L["peak"]}</div>'
-                    f'<div class="big" style="color:{cat(pk.aqi)[1]}">{fmt(pk.aqi)}</div>'
-                    f'<div class="small">{pk.hour.strftime("%a %I %p")}</div></div>',
-                    unsafe_allow_html=True)
-        ch = est["aqi"].iloc[-1] - est["aqi"].iloc[0]
-        arrow, colr, word = (("▲", "#FF7E00", L["worse"]) if ch > 0.5 else
-                             ("▼", "#00E400", L["better"]) if ch < -0.5 else ("■", "#bbb", L["same"]))
-        k4.markdown(f'<div class="panel"><div class="label">{L["chg"]}</div>'
-                    f'<div class="big" style="color:{colr}">{arrow} {abs(int(round(ch)))}</div>'
-                    f'<div class="small">{word}</div></div>', unsafe_allow_html=True)
-
-    # chart: Santa Ana estimate, or the selected station's own 24 hours
-    if len(picked_row):
-        src = hourly[hourly["SiteName"] == picked].dropna(subset=["OZONEPM_AQI"])
-        series = src.groupby("hour", as_index=False)["OZONEPM_AQI"].max().rename(
-            columns={"OZONEPM_AQI": "aqi"})
-        title = L["chart_sel"].format(s=picked)
+    clicked = st.session_state.get("clicked")
+    if clicked:
+        v = idw_point(pts, field, clicked[0], clicked[1])
+        n, c = cat(v)
+        p = pts.dropna(subset=[field]).copy()
+        p["km"] = km_between(clicked[0], clicked[1], p["lat"].values, p["lon"].values)
+        near = "".join(f'<div class="small" style="text-align:left">• {r.SiteName}: '
+                       f'<b style="color:{cat(getattr(r, field))[1]}">{fmt(getattr(r, field))}</b> '
+                       f'({r.km:.1f} km)</div>' for r in p.nsmallest(3, "km").itertuples())
+        body = (f'<div class="label">Clicked point · {metric}</div>'
+                f'<div class="big" style="color:{c}">{fmt(v)}</div>'
+                f'<div style="color:{c};font-weight:700;font-size:0.9rem">{n}</div>'
+                f'<div class="small">{clicked[0]:.4f}, {clicked[1]:.4f} · estimated</div>'
+                f'<div class="label" style="margin-top:6px;text-align:left">Nearest stations (measured)</div>{near}')
     else:
-        series, title = est, L["chart"]
-    with st.container(height=290, border=True):
-        st.markdown(f'<div class="label" style="padding-bottom:6px">{title}</div>',
-                    unsafe_allow_html=True)
+        body = ('<div class="label">Click anywhere on the map</div>'
+                '<div class="small" style="margin-top:6px">to see the estimated value at that spot '
+                'and the nearest measuring stations.</div>')
+    st.markdown(f'<div class="panel" style="min-height:190px">{body}</div>', unsafe_allow_html=True)
+
+    # Santa Ana estimate for every hour (selected hour highlighted)
+    rows = []
+    for h in hours:
+        ph = (df[df["hour"] == h].sort_values("ValidTime").groupby("SiteName", as_index=False).tail(1))
+        rows.append({"hour": pd.Timestamp(h).tz_localize(None), "aqi": idw_point(ph, field, SA_LAT, SA_LON),
+                     "sel": pd.Timestamp(h) == hour})
+    series = pd.DataFrame(rows).dropna()
+    series["Category"] = series["aqi"].apply(lambda a: cat(a)[0])
+    with st.container(height=330, border=True):
+        st.markdown(f'<div class="label" style="text-align:center;padding-bottom:6px">'
+                    f'Santa Ana {metric} per hour · selected hour outlined</div>', unsafe_allow_html=True)
         if len(series):
-            data = series.copy()
-            data["hour"] = data["hour"].dt.tz_localize(None)
-            data["aqi"] = data["aqi"].round(0)
-            data["Category"] = data["aqi"].apply(lambda a: catname(cat(a)[0]))
-            order = [catname(n) for _, n, _ in CATS]
-            hover = alt.selection_point(on="mouseover", empty=True, clear="mouseout")
-            bars = alt.Chart(data).mark_bar(width={"band": 0.8}).encode(
+            chart = alt.Chart(series).mark_bar(width={"band": 0.8}).encode(
                 x=alt.X("yearmonthdatehours(hour):T", title=None,
                         axis=alt.Axis(format="%I %p", labelColor="#ccc")),
                 y=alt.Y("aqi:Q", title=None, axis=alt.Axis(labelColor="#ccc")),
                 color=alt.Color("Category:N", legend=None,
-                                scale=alt.Scale(domain=order, range=[h for _, _, h in CATS])),
-                opacity=alt.condition(hover, alt.value(1.0), alt.value(0.4)),
-                tooltip=[alt.Tooltip("hour:T", title=L["time"], format="%a %I %p"),
-                         alt.Tooltip("aqi:Q", title=L["aqi"]),
-                         alt.Tooltip("Category:N", title=L["category"])],
-            ).add_params(hover).properties(height=225).configure(background="transparent")
-            st.altair_chart(bars, width="stretch")
+                                scale=alt.Scale(domain=[n for _, n, _ in CATS], range=[h for _, _, h in CATS])),
+                stroke=alt.condition("datum.sel", alt.value("#ffffff"), alt.value(None)),
+                strokeWidth=alt.condition("datum.sel", alt.value(2.5), alt.value(0)),
+                tooltip=[alt.Tooltip("hour:T", title="Time", format="%a %I %p"),
+                         alt.Tooltip("aqi:Q", title="AQI", format=".0f"), "Category"],
+            ).properties(height=260).configure(background="transparent")
+            st.altair_chart(chart, width="stretch")
 
-    st.markdown(f'<div class="panel"><div class="label">{L["updated"]}</div>'
-                f'<div style="color:#fff;font-weight:700">{updated.strftime("%m/%d/%Y · %I:%M %p")}'
-                f'</div></div>', unsafe_allow_html=True)
-
-# ===============================================================
-# CENTER bottom: selected station details, or data note
-# ===============================================================
-with center:
-    if len(picked_row):
-        pr = picked_row.iloc[0]
-        cn, cc = cat(pr.OZONEPM_AQI)
-        h = df[df["SiteName"] == pr.SiteName].dropna(subset=["OZONEPM_AQI"]).sort_values("ValidTime")
-        chg = (h["OZONEPM_AQI"].iloc[-1] - h["OZONEPM_AQI"].iloc[0]) if len(h) else 0
-        st.markdown(
-            f'<div class="panel" style="text-align:left"><div class="note">'
-            f'<b style="color:#fff">📍 {L["selected"]}: {pr.SiteName}</b> ({pr.dist_km:.0f} km) · '
-            f'<b style="color:{cc}">AQI {fmt(pr.OZONEPM_AQI)} · {catname(cn)}</b> · '
-            f'PM2.5 <b style="color:{cat(pr.PM25_AQI)[1]}">{fmt(pr.PM25_AQI)}</b> · '
-            f'{"Ozono" if lang == "ES" else "Ozone"} <b style="color:{cat(pr.OZONE_AQI)[1]}">{fmt(pr.OZONE_AQI)}</b> · '
-            f'{"▲" if chg > 0 else "▼" if chg < 0 else "■"} {abs(int(chg))} {L["vs24"]} · '
-            f'{L["lastread"]} {pr.ValidTime.strftime("%I %p")}<br>{ADVICE[lang][cn]}</div></div>',
-            unsafe_allow_html=True)
-    else:
-        st.markdown(f'<div class="panel"><div class="note">{L["note"]}</div></div>',
-                    unsafe_allow_html=True)
+    st.markdown('<div class="panel small" style="text-align:left">The surface is an IDW estimate between '
+                'monitors (closer stations weigh more). Dots are measured values. Data: EPA AirNow '
+                '(preliminary, not regulatory).</div>', unsafe_allow_html=True)
