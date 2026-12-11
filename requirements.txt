@@ -4,3 +4,4 @@ pydeck
 requests
 folium
 streamlit-folium
+scipy
