@@ -83,6 +83,9 @@ def km_between(lat1, lon1, lat2, lon2):
     return np.sqrt(dx ** 2 + dy ** 2)
 
 
+MAX_KM = 15   # cells farther than this from every station are left empty (no guessing)
+
+
 def idw_grid(pts: pd.DataFrame, col: str, power: float = 2.0) -> np.ndarray:
     """Return a 2-D array (rows = LATS, cols = LONS) of IDW-interpolated values."""
     p = pts.dropna(subset=[col])
@@ -90,7 +93,9 @@ def idw_grid(pts: pd.DataFrame, col: str, power: float = 2.0) -> np.ndarray:
         return np.full(GLAT.shape, np.nan)
     d = km_between(GLAT[..., None], GLON[..., None], p["lat"].values, p["lon"].values)
     w = 1.0 / np.maximum(d, 0.5) ** power
-    return (w * p[col].values).sum(-1) / w.sum(-1)
+    g = (w * p[col].values).sum(-1) / w.sum(-1)
+    g[d.min(-1) > MAX_KM] = np.nan
+    return g
 
 
 def idw_point(pts: pd.DataFrame, col: str, lat: float, lon: float, power: float = 2.0):
@@ -103,9 +108,13 @@ def idw_point(pts: pd.DataFrame, col: str, lat: float, lon: float, power: float 
 
 
 # EPA AQI colors, blended smoothly between breakpoints
-BREAKS = np.array([0, 50, 100, 150, 200, 300, 500])
-RGB = np.array([[0, 228, 0], [0, 228, 0], [255, 255, 0], [255, 126, 0],
-                [255, 0, 0], [143, 63, 151], [126, 0, 35]])
+# EPA ramp with shading INSIDE categories (dark green = cleanest), so clean days still show patterns
+BREAKS = np.array([0, 25, 50, 75, 100, 125, 150, 200, 300, 500])
+RGB = np.array([[0, 104, 55], [26, 152, 80], [0, 228, 0], [200, 240, 0], [255, 255, 0],
+                [255, 190, 0], [255, 126, 0], [255, 0, 0], [143, 63, 151], [126, 0, 35]])
+# "Stretched" ramp: blue -> teal -> yellow -> red over TODAY's min..max (shows small differences)
+S_BREAKS = np.array([0.0, 0.33, 0.66, 1.0])
+S_RGB = np.array([[49, 54, 149], [33, 184, 160], [255, 230, 60], [215, 48, 39]])
 CATS = [(50, "Good", "#00E400"), (100, "Moderate", "#FFFF00"),
         (150, "Unhealthy for Sensitive Groups", "#FF7E00"), (200, "Unhealthy", "#FF0000"),
         (300, "Very Unhealthy", "#8F3F97"), (9999, "Hazardous", "#7E0023")]
@@ -128,12 +137,17 @@ def cat(v):
             return name, h
 
 
-def to_rgba(grid: np.ndarray, alpha: float) -> np.ndarray:
-    """Values -> RGBA image (uint8) using the EPA color ramp."""
-    v = np.clip(grid, 0, 500)
+def to_rgba(grid: np.ndarray, alpha: float, stretch: bool = False) -> np.ndarray:
+    """Values -> RGBA image (uint8). EPA ramp, or stretched to the current min..max."""
     img = np.zeros(grid.shape + (4,), dtype=np.uint8)
+    if stretch:
+        lo, hi = np.nanmin(grid), np.nanmax(grid)
+        v = (grid - lo) / max(hi - lo, 1e-6)
+        breaks, rgb = S_BREAKS, S_RGB
+    else:
+        v, breaks, rgb = np.clip(grid, 0, 500), BREAKS, RGB
     for k in range(3):
-        img[..., k] = np.interp(v, BREAKS, RGB[:, k])
+        img[..., k] = np.interp(np.nan_to_num(v), breaks, rgb[:, k])
     img[..., 3] = np.where(np.isnan(grid), 0, int(alpha * 255))
     return img
 
@@ -184,7 +198,7 @@ left, center, right = st.columns([1.1, 2.9, 1.45])
 # ---------------- controls (under the map) ----------------
 with center:
     map_slot = st.container()
-    c1, c2, c3 = st.columns([1.5, 2.2, 1])
+    c1, c2, c3, c4 = st.columns([1.5, 2.0, 0.9, 0.9])
     metric = c1.radio("Pollutant", list(FIELDS), horizontal=True, label_visibility="collapsed")
     field = FIELDS[metric]
     hour_txt = c2.select_slider("Hour", options=[pd.Timestamp(h).isoformat() for h in hours],
@@ -192,7 +206,11 @@ with center:
                                 format_func=lambda h: pd.Timestamp(h).strftime("%a %I %p"),
                                 label_visibility="collapsed")
     hour = pd.Timestamp(hour_txt)
-    alpha = c3.slider("Opacity", 0.2, 0.9, 0.6, 0.05, label_visibility="collapsed")
+    alpha = c3.slider("Opacity", 0.2, 0.9, 0.65, 0.05, label_visibility="collapsed")
+    scale = c4.radio("Colors", ["EPA", "Stretch"], horizontal=True, label_visibility="collapsed",
+                     help="EPA = official AQI colors. Stretch = colors spread over today's lowest to "
+                          "highest value, to see small differences on clean days.")
+    stretch = scale == "Stretch"
 
 # stations reporting in the chosen hour (one value per station)
 pts = (df[df["hour"] == hour].sort_values("ValidTime")
@@ -209,7 +227,7 @@ with map_slot:
                           "World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
                    attr="Esri, HERE, Garmin, © OpenStreetMap contributors")
     folium.raster_layers.ImageOverlay(
-        image=to_rgba(grid, alpha),
+        image=to_rgba(grid, alpha, stretch),
         bounds=[[AOI["s"], AOI["w"]], [AOI["n"], AOI["e"]]],
         mercator_project=True, interactive=False, zindex=1,
     ).add_to(m)
@@ -235,11 +253,22 @@ if lc and [lc["lat"], lc["lng"]] != st.session_state.get("clicked"):
     st.rerun()
 
 with center:
-    st.markdown('<div class="legend">' + "".join(f'<div style="background:{h}"></div>' for _, _, h in CATS)
-                + '</div><div class="small" style="display:flex;justify-content:space-between">'
-                  '<span>0 Good</span><span>51 Moderate</span><span>101 USG</span><span>151 Unhealthy</span>'
-                  '<span>201 Very Unhealthy</span><span>301+ Hazardous</span></div>',
-                unsafe_allow_html=True)
+    valid_now = grid[~np.isnan(grid)]
+    if stretch and valid_now.size:
+        lo, hi = valid_now.min(), valid_now.max()
+        st.markdown('<div class="legend" style="background:linear-gradient(90deg,'
+                    'rgb(49,54,149),rgb(33,184,160),rgb(255,230,60),rgb(215,48,39))"></div>'
+                    f'<div class="small" style="display:flex;justify-content:space-between">'
+                    f'<span>{lo:.0f} (lowest now)</span><span>Stretched colors · {metric}</span>'
+                    f'<span>{hi:.0f} (highest now)</span></div>', unsafe_allow_html=True)
+    else:
+        grad = ",".join(f"rgb({r},{g},{b_}) {100 * x / 300:.0f}%" for x, (r, g, b_) in
+                        zip(BREAKS[BREAKS <= 300], RGB[BREAKS <= 300]))
+        st.markdown(f'<div class="legend" style="background:linear-gradient(90deg,{grad})"></div>'
+                    '<div class="small" style="display:flex;justify-content:space-between">'
+                    '<span>0 Good</span><span>51 Moderate</span><span>101 USG</span>'
+                    '<span>151 Unhealthy</span><span>201 Very Unhealthy</span><span>300+</span></div>',
+                    unsafe_allow_html=True)
 
 # ---------------- LEFT: Santa Ana value + area summary ----------------
 with left:
@@ -320,5 +349,5 @@ with right:
             st.altair_chart(chart, width="stretch")
 
     st.markdown('<div class="panel small" style="text-align:left">The surface is an IDW estimate between '
-                'monitors (closer stations weigh more). Dots are measured values. Data: EPA AirNow '
+                'monitors (closer stations weigh more), shown only within 15 km of a station. Dots are measured values. Data: EPA AirNow '
                 '(preliminary, not regulatory).</div>', unsafe_allow_html=True)
